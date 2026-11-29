@@ -21,6 +21,23 @@ const pages = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
 const link = (n: number) => { const q = new URLSearchParams(sp); q.set('page', String(n)); return `/leads?${q}`; };
 
 // Saved views are plain filter presets, so they are bookmarkable links.
+const personaHref = (p?: string) => {
+  const q = new URLSearchParams(sp);
+  q.delete('page');
+  if (p) q.set('persona', p); else q.delete('persona');
+  const qs = q.toString();
+  return qs ? `/leads?${qs}` : '/leads';
+};
+const PERSONA_LENSES = [
+  { key: '', label: 'Core Score', desc: 'Balanced seller-intent score across all signals.' },
+  { key: 'agent', label: 'Listing Agent', desc: 'Ranked by seller timing, pre-sale prep, Prop 13 tenure & life-event signals.' },
+  { key: 'flipper', label: 'Flipper', desc: 'Ranked by distress friction, stalled remodels, vintage stock & teardown ratio.' },
+  { key: 'developer', label: 'Developer', desc: 'Ranked by SB 9/SB 79 upzoning, oversized lots, under-built FAR & demo/ADU activity.' },
+  { key: 'investor', label: 'Investor', desc: 'Ranked by multi-unit yield, STR licensing, ADU upside & absentee/portfolio signals.' },
+];
+const activePersona = filters.persona ?? '';
+const activeLens = PERSONA_LENSES.find((l) => l.key === activePersona) ?? PERSONA_LENSES[0]!;
+
 const VIEWS = [
   { key: 'all', label: 'All', href: '/leads' },
   { key: 'hot', label: 'Hot', href: '/leads?min=80' },
@@ -34,14 +51,23 @@ const statusOptions = [{ value: '', label: 'Any status' }, ...Object.entries(LEA
 const now = new Date();
 ---
 <AppShell title="Leads" active="leads">
-  <PageHeader eyebrow={`${fmtNum(result.total)} ${result.total === 1 ? 'property' : 'properties'}`} title="Leads" description={result.items.some((l) => l.ai_headline) ? 'Ranked by score unless you sort differently. Headlines written by AI.' : 'Ranked by score unless you sort differently.'} />
+  <PageHeader eyebrow={`${fmtNum(result.total)} ${result.total === 1 ? 'property' : 'properties'}`} title="Leads" description={activePersona ? activeLens.desc : (result.items.some((l) => l.ai_headline) ? 'Ranked by score unless you sort differently. Headlines written by AI.' : 'Ranked by score unless you sort differently.')} />
   <Stack gap={6}>
-    <nav aria-label="Saved views" class="flex flex-wrap gap-2">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <nav aria-label="Buyer and seller persona lens" class="inline-flex flex-wrap items-center gap-1 rounded-lg border border-line bg-sunken/70 p-1">
+        <span class="px-2 text-2xs font-semibold uppercase tracking-wider text-ink-faint">Lens</span>
+        {PERSONA_LENSES.map((l) => (
+          <a href={personaHref(l.key)} data-persona-lens={l.key || 'core'} aria-current={activePersona === l.key ? 'page' : undefined}
+            class="inline-flex h-7 items-center rounded-md px-3 text-xs font-medium text-ink-muted transition hover:text-ink aria-[current=page]:bg-surface aria-[current=page]:font-semibold aria-[current=page]:text-ink aria-[current=page]:shadow-xs">{l.label}</a>
+        ))}
+      </nav>
+      <nav aria-label="Saved views" class="flex flex-wrap gap-2">
       {VIEWS.map((v) => (
         <a href={v.href} data-view={v.key} aria-current={activeView === v.key ? 'page' : undefined}
           class="inline-flex h-8 items-center rounded-full border border-line-strong bg-surface px-3.5 text-sm font-medium text-ink-muted hover:bg-sunken hover:text-ink aria-[current=page]:border-accent aria-[current=page]:bg-accent aria-[current=page]:text-accent-fg">{v.label}</a>
       ))}
-    </nav>
+      </nav>
+    </div>
 
     <form method="get" role="search" aria-label="Lead filters" class="flex flex-wrap items-end gap-3">
       <label class="flex flex-col gap-1 text-xs font-medium text-ink-muted">Address or APN
@@ -54,13 +80,14 @@ const now = new Date();
       <Select label="Status" name="status" value={sp.get('status') ?? ''} class="w-44" options={statusOptions} />
       <Select label="Sort by" name="sort" value={sp.get('sort') ?? 'score'} class="w-44" options={[{ value: 'score', label: 'Score, high to low' }, { value: 'recent', label: 'Most recent event' }, { value: 'lot', label: 'Lot size' }, { value: 'address', label: 'Address' }]} />
       {sp.get('new') === '1' && <input type="hidden" name="new" value="1" />}
+      {activePersona && <input type="hidden" name="persona" value={activePersona} />}
       <Button type="submit" variant="primary">Apply</Button>
       {keys.length > 0 && <Button href="/leads" variant="ghost">Clear</Button>}
     </form>
 
     {result.items.length === 0
       ? <EmptyState title="No leads match" description="Remove a filter or pick another view." />
-      : <LeadList leads={result.items} startRank={(page - 1) * PAGE_SIZE + 1} now={now} />}
+      : <LeadList leads={result.items} startRank={(page - 1) * PAGE_SIZE + 1} now={now} persona={filters.persona} />}
 
     <nav aria-label="Pagination" class="flex items-center justify-between gap-3 text-sm">
       <span class="text-ink-muted">Page {page} of {pages}</span>

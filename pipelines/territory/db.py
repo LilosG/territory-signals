@@ -67,3 +67,28 @@ def refresh_dashboard_aggregates() -> bool:
         print(f"WARNING: could not refresh dashboard aggregates: {type(exc).__name__}: {exc}",
               file=sys.stderr)
         return False
+
+
+_orig_refresh_dashboard_aggregates = refresh_dashboard_aggregates
+
+
+def refresh_dashboard_aggregates(*args, **kwargs):
+    """Refresh dashboard aggregates plus the 4-persona materialized view; warn and return False on failure."""
+    res = _orig_refresh_dashboard_aggregates(*args, **kwargs)
+    if res is False:
+        return False
+    try:
+        passed_conn = args[0] if args else kwargs.get("conn")
+        if passed_conn is not None:
+            if passed_conn.execute("select to_regclass('private.parcel_persona_scores')").fetchone()[0]:
+                passed_conn.execute("refresh materialized view private.parcel_persona_scores")
+        else:
+            with connect() as conn:
+                if conn.execute("select to_regclass('private.parcel_persona_scores')").fetchone()[0]:
+                    conn.execute("refresh materialized view private.parcel_persona_scores")
+                conn.commit()
+    except Exception as exc:
+        import sys
+        print(f"WARNING: could not refresh parcel_persona_scores: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return False
+    return res

@@ -4,9 +4,9 @@
 
 The provider is deliberately split in two parts:
 
-* pure parsers (``parse_owner``, ``parse_recorder_documents``, ``parse_sale_records``) that turn an ATTOM
+- pure parsers (``parse_owner``, ``parse_recorder_documents``, ``parse_sale_records``) that turn an ATTOM
   expanded profile / expanded sales history payload into the database shapes; and
-* a thin client that caches every raw JSON response permanently in ``raw_records`` and records every API
+- a thin client that caches every raw JSON response permanently in ``raw_records`` and records every API
   call attempt in ``api_usage_log`` before allowing the next one.
 
 A parcel is therefore never fetched twice unless ``refresh_days`` is set and the cache entry is older than
@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping, Optional
 
-from territory.scoring_engine import load_recorder_signals, load_transfer_types, norm_doc_type
+from territory.scoring_engine import is_non_sale_document, load_non_sale_types, load_recorder_signals, load_transfer_types, norm_doc_type
 
 from .base import NotConfiguredError, OwnerDataProvider, OwnerRecord, SaleRecord
 
@@ -39,11 +39,7 @@ _SENSITIVE_KEY = re.compile(r"(phone|ssn|social.?security|email|cell|fax)", re.I
 
 
 def redact_payload(obj: Any) -> Any:
-    """Recursively replace phone / SSN / email fields before a raw response is stored.
-
-    The cached response keeps every property, owner, value, mortgage and recorder field the pipeline uses;
-    only personal contact identifiers are blanked. The raw ATTOM payload is never written to disk with them.
-    """
+    """Recursively replace phone / SSN / email fields before a raw response is stored."""
     if isinstance(obj, Mapping):
         return {k: ("[redacted]" if _SENSITIVE_KEY.search(str(k)) else redact_payload(v))
                 for k, v in obj.items()}
@@ -56,9 +52,6 @@ class QuotaExceededError(RuntimeError):
     """Raised when the next ATTOM call would exceed the daily --max-calls budget."""
 
 
-# ---------------------------------------------------------------------------------------
-# small parsing helpers
-# ---------------------------------------------------------------------------------------
 def _first(payload: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
     if not isinstance(payload, Mapping):
         return None
@@ -118,7 +111,7 @@ def _address_line(profile: Mapping[str, Any]) -> str:
 
 def _mailing(owner: Mapping[str, Any]) -> tuple[str, Optional[str], Optional[str]]:
     """(one-line mailing address, state, zip) from either ATTOM mailing shape."""
-    raw = owner.get("mailingaddressunparsed") or owner.get("mailingAddressUnparsed")
+    raw = owner.get("mailingAddressOneLine") or owner.get("mailingaddressunparsed") or owner.get("mailingAddressUnparsed")
     mail = _as_dict(owner.get("mailingaddress") or owner.get("mailingAddress"))
     if mail:
         parts = [mail.get("line1"), mail.get("line2"), mail.get("locality"),
@@ -147,25 +140,49 @@ def _owner_name(owner: Mapping[str, Any]) -> Optional[str]:
     return _s(owner.get("fullname") or owner.get("name"))
 
 
+def _format_sd_apn(apn: str) -> str:
+    """Format 10-digit SanGIS APN ('3506320100') as ATTOM San Diego APN ('350-632-01-00')."""
+    digits = re.sub(r"[^0-9]", "", apn or "")
+    if len(digits) == 10 and "-" not in (apn or ""):
+        return f"{digits[:3]}-{digits[3:6]}-{digits[6:8]}-{digits[8:10]}"
+    return (apn or "").strip()
+
+
+def _split_address_params(address: str) -> dict[str, str]:
+    """Split '1402 WILBUR AVE, San Diego, CA 92109' into ATTOM address1 + address2 params."""
+    parts = [p.strip() for p in address.split(",") if p.strip()]
+    if len(parts) >= 2:
+        return {"address1": parts[0], "address2": ", ".join(parts[1:])}
+    return {"address1": address.strip(), "address2": "San Diego, CA"}
+
+
 def parse_owner(apn: str, profile_payload: Optional[Mapping[str, Any]],
                 history_payload: Optional[Mapping[str, Any]] = None,
                 as_of: Optional[date] = None) -> Optional[OwnerRecord]:
-    """Turn one expanded profile (plus optional recorder history) into an OwnerRecord.
-
-    ATTOM payloads with no property are not an owner row (None). The returned fields are the only ones
-    stored: no phone numbers, SSNs, or other personal identifiers are read or retained.
-    """
+    """Turn one expanded profile (plus optional recorder history) into an OwnerRecord."""
     profile = _first(profile_payload)
     if profile is None:
         return None
     assessment = _as_dict(profile.get("assessment"))
-    owner = _as_dict(assessment.get("owner"))
+    owner = _as_dict(assessment.get("owner")) or _as_dict(profile.get("owner"))
+    if not owner and history_payload:
+        hist_prop = _first(history_payload)
+        if hist_prop:
+            owner = _as_dict(hist_prop.get("owner"))
     property_addr = _address_line(profile)
     mail_text, mail_state, _mail_zip = _mailing(owner)
     prop_state = _s(_dig(profile, "address", "countrySubd"))
     out_of_state = bool(mail_state and prop_state and mail_state.upper() != prop_state.upper())
-    absentee = bool(mail_text) and (out_of_state or _norm_addr(mail_text) != _norm_addr(property_addr))
-    owner_occupied = bool(mail_text) and not absentee
+    abs_status = str(owner.get("absenteeOwnerStatus") or "").strip().upper()
+    if abs_status == "O":
+        absentee = False
+        owner_occupied = True
+    elif abs_status == "A":
+        absentee = True
+        owner_occupied = False
+    else:
+        absentee = bool(mail_text) and (out_of_state or _norm_addr(mail_text) != _norm_addr(property_addr))
+        owner_occupied = bool(mail_text) and not absentee
 
     mortgage = _as_dict(profile.get("mortgage"))
     mortgage_amount = _num(mortgage.get("amount"), mortgage.get("mortgageAmount"),
@@ -179,8 +196,9 @@ def parse_owner(apn: str, profile_payload: Optional[Mapping[str, Any]],
                      _dig(assessment, "assessed", "assdTtlValue"),
                      _dig(assessment, "market", "marketTotalValue")) or 0.0
 
-    docs = parse_recorder_documents(apn, history_payload)
-    conveyances = [d for d in docs if not d.is_distress]
+    non_sales = load_non_sale_types()
+    docs = parse_recorder_documents(apn, history_payload, non_sale_types=non_sales)
+    conveyances = [d for d in docs if not d.is_distress and not d.is_non_sale]
     last_date: Optional[date] = None
     last_price: Optional[float] = None
     if conveyances:
@@ -189,8 +207,11 @@ def parse_owner(apn: str, profile_payload: Optional[Mapping[str, Any]],
         last_price = last.amount if not last.is_transfer and last.amount and last.amount > 0 else None
     if last_date is None:
         sale = _as_dict(profile.get("sale"))
-        last_date = _parse_date(sale.get("salesearchdate") or sale.get("saleTransDate"))
-        last_price = _num(sale.get("saleamt") or sale.get("amount"))
+        cand_amt = _num(sale.get("saleamt") or sale.get("amount"))
+        cand_type = sale.get("documentType") or sale.get("saleTransType") or sale.get("deedType") or ""
+        if not is_non_sale_document(cand_type, cand_amt, non_sales):
+            last_date = _parse_date(sale.get("salesearchdate") or sale.get("saleTransDate"))
+            last_price = cand_amt if cand_amt and cand_amt > 0 else None
 
     equity = round(est_value - (mortgage_amount or 0.0 if mortgage_open else 0.0), 2)
     return OwnerRecord(
@@ -223,6 +244,7 @@ class RecorderDocument:
     is_transfer: bool
     is_distress: bool
     signal: Optional[str] = None
+    is_non_sale: bool = False
 
     @property
     def normal_type(self) -> str:
@@ -233,34 +255,71 @@ def _history_items(history_payload: Optional[Mapping[str, Any]]) -> list[dict[st
     prop = _first(history_payload)
     if prop is None:
         return []
-    items = prop.get("salehistory")
+    items = prop.get("saleHistory") or prop.get("salehistory")
     if isinstance(items, list):
         return [dict(x) for x in items if isinstance(x, Mapping)]
     return []
 
 
+def load_non_conveyances(path=None) -> set[str]:
+    from pathlib import Path as _Path
+    import yaml
+    from territory.scoring_engine import TRANSFER_TYPES_PATH
+    raw = yaml.safe_load(_Path(path or TRANSFER_TYPES_PATH).read_text(encoding="utf-8"))
+    return {norm_doc_type(x) for x in (raw.get("non_conveyance_types") or ())}
+
+
 def parse_recorder_documents(apn: str, history_payload: Optional[Mapping[str, Any]],
                              transfer_types: Optional[Mapping[str, Mapping[str, str]]] = None,
                              recorder_signals: Optional[Mapping[str, Mapping[str, str]]] = None,
+                             non_sale_types: Optional[Any] = None,
                              ) -> list[RecorderDocument]:
-    """Every dated recorder document in an expanded history, classified as conveyance or distress.
-
-    Returns newest first, deterministically. Unknown document types are conveyances with no transfer flag
-    (ordinary deeds), never signals.
-    """
+    """Every dated recorder document in an expanded history, classified as conveyance or distress."""
     transfers = transfer_types if transfer_types is not None else load_transfer_types()
     distress = recorder_signals if recorder_signals is not None else load_recorder_signals()
+    non_conv = load_non_conveyances() | ({norm_doc_type(x) for x in non_sale_types} if non_sale_types else set())
     out: list[RecorderDocument] = []
     for item in _history_items(history_payload):
-        when = _parse_date(item.get("saleTransDate") or item.get("saleSearchDate") or item.get("documentDate"))
+        amt_obj = _as_dict(item.get("amount"))
+        when = _parse_date(
+            item.get("saleTransDate") or item.get("saleSearchDate")
+            or amt_obj.get("saleRecDate") or item.get("documentDate")
+        )
         if when is None:
             continue
-        doc_type = str(item.get("documentType") or item.get("documentTypeCode") or "").strip()
-        code = str(item.get("documentTypeCode") or "").strip()
-        keys = [norm_doc_type(doc_type), norm_doc_type(code)]
-        transfer = next((transfers[k] for k in keys if k in transfers), None)
-        record = next((distress[k] for k in keys if k in distress), None)
-        amount = _num(item.get("saleAmt"), item.get("saleAmount"), item.get("amount"))
+        doc_type = str(
+            item.get("documentType") or amt_obj.get("saleTransType")
+            or amt_obj.get("saleDocType") or item.get("documentTypeCode")
+            or amt_obj.get("deedType") or ""
+        ).strip()
+        code = str(item.get("documentTypeCode") or amt_obj.get("deedType") or "").strip()
+        trans_type = norm_doc_type(str(amt_obj.get("saleTransType") or ""))
+        doc_cat = norm_doc_type(str(amt_obj.get("saleDocType") or ""))
+        norm_code = norm_doc_type(code)
+        keys = [norm_doc_type(doc_type), norm_code, doc_cat, trans_type]
+        raw_amt = item.get("amount")
+        amount = _num(
+            item.get("saleAmt"), item.get("saleAmount"),
+            amt_obj.get("saleAmt"), amt_obj.get("saleamt"),
+            None if isinstance(raw_amt, Mapping) else raw_amt,
+        )
+        record = next((distress[k] for k in keys if k and k in distress), None)
+        if record is None and (any(k in non_conv for k in keys if k) or doc_cat == "mortgage"):
+            continue
+        transfer = next((transfers[k] for k in keys if k and k in transfers), None)
+        if record is None and transfer is None and (amount is None or amount <= 0):
+            buyer = str(item.get("buyerName") or "").upper()
+            if norm_code == "it":
+                transfer = {"kind": "trust", "label": "Interspousal transfer deed"}
+                doc_type = "Interspousal Transfer"
+            elif norm_code == "qc" or trans_type == "nominal/quit claim":
+                if any(tok in buyer for tok in ("TRUST", "TR,", "TR ", "ESTATE", "HEIR")):
+                    transfer = {"kind": "trust", "label": "Trust transfer deed"}
+                    doc_type = "Trust Transfer Deed"
+                else:
+                    continue
+            elif trans_type == "resale" and norm_code in ("", "deed"):
+                continue
         out.append(RecorderDocument(
             apn=apn, document_date=when, doc_type=doc_type or (transfer or record or {}).get("label", ""),
             code=code, amount=amount,
@@ -275,11 +334,12 @@ def parse_recorder_documents(apn: str, history_payload: Optional[Mapping[str, An
 
 def parse_sale_records(apn: str, history_payload: Optional[Mapping[str, Any]],
                        transfer_types: Optional[Mapping[str, Mapping[str, str]]] = None,
+                       non_sale_types: Optional[Mapping[str, Mapping[str, Any]]] = None,
                        ) -> list[SaleRecord]:
-    """Actual conveyances for ``sales_history``. Distress recordings never enter that table."""
+    """Actual conveyances for ``sales_history``. Distress and non-sale loan/nominal recordings never enter."""
     out: list[SaleRecord] = []
-    for doc in parse_recorder_documents(apn, history_payload, transfer_types=transfer_types):
-        if doc.is_distress:
+    for doc in parse_recorder_documents(apn, history_payload, transfer_types=transfer_types, non_sale_types=non_sale_types):
+        if doc.is_distress or doc.is_non_sale:
             continue
         out.append(SaleRecord(
             apn=apn, sale_date=doc.document_date,
@@ -304,16 +364,8 @@ def recorder_signal_candidates(apn: str, docs: Iterable[RecorderDocument]) -> li
     return out
 
 
-# ---------------------------------------------------------------------------------------
-# provider: cache + quota governor
-# ---------------------------------------------------------------------------------------
 class AttomOwnerProvider(OwnerDataProvider):
-    """ATTOM Property API provider.
-
-    ``conn``/``run_id`` enable the permanent raw-record cache and the daily call ledger. ``fetcher`` replaces
-    the HTTP call (tests pass recorded fixtures). Without a key and without a fetcher the provider refuses to
-    start, exactly as the Phase 3 skeleton did.
-    """
+    """ATTOM Property API provider with permanent cache and daily call quota governor."""
 
     provider = SOURCE_KEY
 
@@ -336,8 +388,8 @@ class AttomOwnerProvider(OwnerDataProvider):
         self._timeout = timeout
         self.calls_made = 0
         self.cache_hits = 0
+        self._apn_variant: dict[str, Optional[str]] = {}
 
-    # ---- run / usage bookkeeping --------------------------------------------------------
     def _ensure_run(self) -> Optional[str]:
         if self._run_id is not None:
             return self._run_id
@@ -381,7 +433,6 @@ class AttomOwnerProvider(OwnerDataProvider):
                 f"ATTOM daily call budget reached ({self._max_calls} calls on {self._today()}); "
                 "no further API calls will be made today.")
 
-    # ---- cache ---------------------------------------------------------------------------
     @staticmethod
     def _source_record_id(apn: str, endpoint: str, variant: str = "apn") -> str:
         return f"apn:{apn}:{endpoint}:{variant}"
@@ -417,7 +468,6 @@ class AttomOwnerProvider(OwnerDataProvider):
             (SOURCE_KEY, source_record_id, run_id, Jsonb(redact_payload(dict(payload))),
              datetime.now(timezone.utc)))
 
-    # ---- HTTP ----------------------------------------------------------------------------
     def _http(self, endpoint: str, apn: str, address: Optional[str],
               use_address: bool = False) -> tuple[dict[str, Any], int]:
         import requests
@@ -425,11 +475,11 @@ class AttomOwnerProvider(OwnerDataProvider):
         root = BASE_URL.rstrip("/")
         path = "property/expandedprofile" if endpoint == PROFILE_ENDPOINT else "saleshistory/expandedhistory"
         if use_address and address:
-            params: dict[str, str] = {"address1": address}
+            params: dict[str, str] = _split_address_params(address)
         elif apn:
-            params = {"apn": apn, "fips": FIPS_SAN_DIEGO}
+            params = {"apn": _format_sd_apn(apn), "fips": FIPS_SAN_DIEGO}
         elif address:
-            params = {"address1": address}
+            params = _split_address_params(address)
         else:
             params = {}
         headers = {"apikey": self._api_key or "", "Accept": "application/json"}
@@ -462,19 +512,31 @@ class AttomOwnerProvider(OwnerDataProvider):
 
     def _profile(self, apn: str, address: Optional[str]) -> dict[str, Any]:
         payload = self._request(PROFILE_ENDPOINT, apn, address)
-        if _first(payload) is None and address:
+        if _first(payload) is not None:
+            self._apn_variant[apn] = "apn"
+            return payload
+        if address:
             payload = self._request(PROFILE_ENDPOINT, apn, address, variant="address")
+            self._apn_variant[apn] = "address" if _first(payload) is not None else "none"
+            return payload
+        self._apn_variant[apn] = "none"
         return payload
 
     def _history(self, apn: str, address: Optional[str]) -> dict[str, Any]:
+        known = self._apn_variant.get(apn)
+        if known == "none":
+            return {"property": []}
+        if known == "address" and address:
+            return self._request(HISTORY_ENDPOINT, apn, address, variant="address")
         payload = self._request(HISTORY_ENDPOINT, apn, address)
         if _first(payload) is None and address:
             payload = self._request(HISTORY_ENDPOINT, apn, address, variant="address")
         return payload
 
-    # ---- OwnerDataProvider ---------------------------------------------------------------
     def get_owner(self, apn: str, address: Optional[str] = None) -> Optional[OwnerRecord]:
         profile = self._profile(apn, address)
+        if _first(profile) is None:
+            return None
         history = self._history(apn, address)
         return parse_owner(apn, profile, history, as_of=self._as_of)
 

@@ -72,6 +72,73 @@ export const POST: APIRoute = async ({ params, request, locals, cookies, redirec
       const { error } = await db.rpc('create_share_link', { p_apn: str('apn') });
       return error ? fail(clean(error.message)) : done('Share link created. Copy it from the Share links panel.');
     }
+    case 'crm-push': {
+      const apn = str('apn');
+      const webhookUrl = import.meta.env.CRM_WEBHOOK_URL || process.env.CRM_WEBHOOK_URL || '';
+      const fubKey = import.meta.env.FUB_API_KEY || process.env.FUB_API_KEY || '';
+      if (!apn) return fail('Missing parcel APN.');
+      if (!webhookUrl && !fubKey) {
+        return fail('CRM webhook not configured yet. Set CRM_WEBHOOK_URL or FUB_API_KEY in dashboard/.env.');
+      }
+      const payload = {
+        source: 'Before They Sell',
+        type: 'Territory Signal',
+        apn,
+        address: str('address'),
+        neighborhood: str('neighborhood'),
+        score: str('score'),
+        recipe: str('recipe'),
+        owner_name: str('owner_name'),
+        mailing_address: str('mailing_address'),
+        why: str('why'),
+        share_url: str('share_url'),
+        draft_content: str('draft_content'),
+      };
+      try {
+        let resp: Response;
+        let targetName = 'webhook';
+        if (fubKey) {
+          targetName = 'follow_up_boss';
+          const auth = btoa(`${fubKey}:`);
+          resp = await fetch('https://api.followupboss.com/v1/events', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Basic ${auth}` },
+            body: JSON.stringify({
+              source: 'Before They Sell',
+              type: 'Seller Inquiry',
+              message: `${payload.recipe || 'Territory Signal'} (Score ${payload.score}): ${payload.why}`,
+              person: {
+                firstName: payload.owner_name || 'Homeowner',
+                addresses: payload.mailing_address ? [{ street: payload.mailing_address }] : [],
+              },
+              property: { street: payload.address, city: payload.neighborhood || 'San Diego', state: 'CA' },
+            }),
+          });
+        } else {
+          resp = await fetch(webhookUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+        }
+        await db.rpc('log_crm_dispatch', {
+          p_apn: apn,
+          p_target: targetName,
+          p_status: resp.ok ? 'sent' : 'failed',
+          p_http_status: resp.status,
+          p_note: resp.ok ? null : `HTTP ${resp.status}`,
+        });
+        return resp.ok
+          ? done(`Pushed ${payload.address || apn} to ${targetName.replace('_', ' ')}.`)
+          : fail(`CRM push returned HTTP ${resp.status}.`);
+      } catch (err) {
+        await db.rpc('log_crm_dispatch', {
+          p_apn: apn, p_target: fubKey ? 'follow_up_boss' : 'webhook',
+          p_status: 'failed', p_http_status: null, p_note: String(err),
+        });
+        return fail('CRM push failed to connect.');
+      }
+    }
     case 'share-revoke': {
       const { error } = await db.rpc('revoke_share_link', { p_token: str('token') });
       return error ? fail(clean(error.message)) : done('Share link revoked. It no longer opens.');

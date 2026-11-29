@@ -112,7 +112,7 @@ def test_scores_are_append_only_history_with_required_columns(db):
     rows = db.execute("select score, model_version, uses_sample_data, recipe_matches, components, "
                       "reason_text from scores where apn='3000000400' order by scored_at").fetchall()
     assert len(rows) == 2 and rows[0][:4] == rows[1][:4]
-    assert rows[0][1] == "v0.7-attom" and rows[0][2] is False
+    assert rows[0][1] == "v0.8-lifecycle" and rows[0][2] is False
     assert rows[0][4][0]["signal_id"] and rows[0][5].startswith("Tax-defaulted")
     with pytest.raises(psycopg.errors.RestrictViolation):
         db.execute("update scores set score = 1")
@@ -175,7 +175,7 @@ def test_sample_owner_layer_is_labeled_idempotent_and_flows_to_scores(db):
     add_territory(db)
     for i, code in enumerate(["11", "17", "15"]):
         parcel(db, f"300000090{i}", code, n=i)
-    client = load_client("kaiser-team")
+    client = load_client("kaiser-team").model_copy(update={"owner_data_provider": "sample"})
     res = load_owner_layer(db, client, AS_OF, CFG)
     assert res["residential_parcels"] == 2 and res["owners_inserted"] == 2 and res["sales_inserted"] >= 2
     assert db.execute("select count(*) from owners where apn='3000000902'").fetchone()[0] == 0   # non-residential

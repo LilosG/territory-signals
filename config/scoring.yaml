@@ -1,6 +1,6 @@
 # Deterministic scoring model. No AI is used anywhere in scoring (CLAUDE.md AI rules).
 # Score = min(100, round_half_up(weighted_sum x stacking_multiplier)).
-model_version: "v0.7-attom"
+model_version: "v0.8-lifecycle"
 
 # ---- Residential filter ------------------------------------------------------------
 # Only parcels whose parcels.land_use is one of these codes are scored.
@@ -106,6 +106,33 @@ signals:
       high: 9
       moderate: 4
 
+# ---- Signal lifecycle & supersession -----------------------------------------------------
+# Applied deterministically in effective_signals() before component scoring, recipes or backtests:
+# 1. Point-in-time causality: signals dated after `as_of` are ignored.
+# 2. Arm's-length sale epoch: dynamic (non-snapshot) signals dated strictly before the parcel's
+#    latest arm's-length sale (<= as_of) belong to a prior owner and are retired.
+# 3. State supersession:
+#    - permit_stalled is superseded by an un-stalled permit_approved in the same group (or same
+#      project_id across structural groups) issued on/after the stalled expiry date, or issued
+#      on/after the stalled permit's issue_date and still unexpired on `as_of`.
+#    - Any permit with a permit_stalled row retires its own earlier permit_approved (same approval_id),
+#      so an expired permit never scores as an active approved permit.
+#    - stro_license_removed is superseded by an effective stro_license_active dated on/after removal.
+#    - code_violation_open is superseded by code_violation_closed for the same case_id (or >= open date).
+lifecycle:
+  prior_owner_sale_resets_dynamic_signals: true
+  supersede:
+    permit_stalled:
+      by: permit_approved
+      match_same_group: true
+      match_same_project_groups: [remodel_addition, adu, demolition_lot_split]
+      retire_own_approval: true
+    stro_license_removed:
+      by: stro_license_active
+    code_violation_open:
+      by: code_violation_closed
+      match_detail_key: case_id
+
 # ---- Owner modifiers (owners table, latest as_of per parcel; static) ---------------------
 # out_of_state and absentee are not additive: out_of_state (+15) when true, otherwise absentee (+13).
 # Total owner-modifier contribution is capped (over the cap, every owner component is scaled
@@ -160,7 +187,7 @@ recipes:
         - {owner: years_owned, gte: 15}
         - any:
             - {signal: tax_default}
-            - {signal: code_violation_open}
+            - {signal: code_violation_open, within_days: 730}
             - {signal: stro_license_removed, within_days: 730}
             - {signal: permit_stalled}
   builder_bait:
@@ -218,7 +245,7 @@ recipes:
       any:
         - {signal: tax_default, within_days: 730}
         - {signal: notice_of_default, within_days: 730}
-        - {signal: code_violation_open}
+        - {signal: code_violation_open, within_days: 730}
         - all:
             - {signal: stro_license_removed, within_days: 365}
             - {owner: mortgage_open, is: true}

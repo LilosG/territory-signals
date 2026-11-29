@@ -39,7 +39,7 @@ WORKING_COUNTS_BEFORE = _row_counts(WORKING_URL)
 
 def _drop_test_db(admin) -> None:
     admin.execute(
-        "select pg_terminate_backend(pid) from pg_stat_activity where datname = %s and pid <> pg_backend_pid()",
+        "select pg_terminate_backend(pid) from pg_stat_activity where datname = %s and pid <> pg_backend_pid() and usename = current_user",
         (TEST_DB,))
     admin.execute(f'drop database if exists "{TEST_DB}"')
 

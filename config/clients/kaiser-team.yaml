@@ -4,7 +4,7 @@ territory:
   planning_areas: [La Jolla, Pacific Beach, Mission Beach]
   zips: ["92037", "92109"]
   neighborhoods: [La Jolla, Pacific Beach, Mission Beach]
-owner_data_provider: hybrid   # ATTOM for prioritized parcels; labeled sample data for the rest
+owner_data_provider: attom   # ATTOM for prioritized parcels; labeled sample data for the rest
 
 # Agents and assistants. Empty until Mike supplies real names and DRE license numbers (D11):
 # drafts are still created but are flagged blocked and cannot be approved.

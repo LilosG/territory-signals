@@ -102,6 +102,29 @@ def load_recorder_signals(path: str | Path | None = None) -> dict[str, dict[str,
     return {norm_doc_type(k): dict(v) for k, v in (raw.get("recorder_signals") or {}).items()}
 
 
+def load_non_sale_types(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """doc_type (normalized) -> {kind, label, max_price} for financing, corrections and nominal deeds."""
+    raw = yaml.safe_load(Path(path or TRANSFER_TYPES_PATH).read_text(encoding="utf-8"))
+    max_price = float(raw.get("nominal_max_price", 1000))
+    return {
+        norm_doc_type(k): {**v, "max_price": max_price if v.get("kind") == "nominal" else None}
+        for k, v in (raw.get("non_sale_types") or {}).items()
+    }
+
+
+def is_non_sale_document(doc_type: Any, amount: Optional[float] = None,
+                         non_sale_types: Optional[Mapping[str, Mapping[str, Any]]] = None) -> bool:
+    """True when a recorder entry is a loan/correction, or a nominal quitclaim without market consideration."""
+    table = non_sale_types if non_sale_types is not None else load_non_sale_types()
+    spec = table.get(norm_doc_type(doc_type))
+    if spec is None:
+        return False
+    if spec.get("kind") == "nominal":
+        limit = float(spec.get("max_price") if spec.get("max_price") is not None else 1000.0)
+        return amount is None or float(amount) <= limit
+    return True
+
+
 def resolve_tenure(owner: Optional[Owner], sales: Sequence[tuple[Optional[date], Optional[str]]],
                    transfer_types: Mapping[str, Mapping[str, str]]) -> Optional[Owner]:
     """Ownership rule. `sales` is the parcel's sales_history as (sale_date, doc_type).
@@ -186,29 +209,119 @@ def norm_class(v: Any) -> str:
 # ---------------------------------------------------------------------------------------
 # which signals count
 # ---------------------------------------------------------------------------------------
-def latest_snapshot_dates(signals: Sequence[Sig], cfg: Mapping[str, Any]) -> dict[str, date]:
-    """Latest signal_date per snapshot signal type, over ALL live signals (not one parcel)."""
+def _iso_date(v: Any) -> Optional[date]:
+    if isinstance(v, date):
+        return v
+    if isinstance(v, str) and len(v) >= 10:
+        try:
+            return date.fromisoformat(v[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def latest_snapshot_dates(signals: Sequence[Sig], cfg: Mapping[str, Any],
+                          as_of: Optional[date] = None) -> dict[str, date]:
+    """Latest signal_date per snapshot signal type (<= as_of when given), over ALL live signals."""
     out: dict[str, date] = {}
     for s in signals:
         if cfg["signals"].get(s.type, {}).get("snapshot") and s.date is not None:
+            if as_of is not None and s.date > as_of:
+                continue
             if s.type not in out or s.date > out[s.type]:
                 out[s.type] = s.date
     return out
 
 
+def _parse_iso(v: Any) -> Optional[date]:
+    if isinstance(v, date):
+        return v
+    if isinstance(v, str) and len(v) >= 10:
+        try:
+            return date.fromisoformat(v[:10])
+        except ValueError:
+            return None
+    return None
+
+
 def effective_signals(signals: Sequence[Sig], cfg: Mapping[str, Any],
-                      snapshot_dates: Mapping[str, date]) -> list[Sig]:
-    """Signals that may score or trigger a recipe. Applies the snapshot rule (only the latest
-    snapshot, so repeated rows never stack) and the permit_stalled group restriction."""
-    out = []
+                      snapshot_dates: Mapping[str, date],
+                      as_of: Optional[date] = None,
+                      last_sale_date: Optional[date] = None,
+                      last_arm_length_sale: Optional[date] = None) -> list[Sig]:
+    sale_epoch = last_sale_date or last_arm_length_sale
+    """Signals that may score or trigger a recipe, after snapshot, epoch and lifecycle supersession."""
+    candidates: list[Sig] = []
     for s in signals:
         sc = cfg["signals"].get(s.type)
         if sc is None:
             continue
+        if as_of is not None and s.date is not None and not sc.get("snapshot") and s.date > as_of:
+            continue
         if sc.get("snapshot") and s.date != snapshot_dates.get(s.type):
+            continue
+        if (sale_epoch is not None and not sc.get("snapshot")
+                and s.date is not None and s.date < sale_epoch):
             continue
         if s.type == "permit_stalled" and s.group not in sc.get("groups", ()):
             continue
+        candidates.append(s)
+
+    approved_by_group: dict[str, list[tuple[Optional[date], Optional[date], str]]] = {}
+    active_stro_dates: list[date] = []
+    closed_cases: dict[str, Optional[date]] = {}
+    for s in candidates:
+        d = s.details or {}
+        if s.type == "permit_approved":
+            aid = str(d.get("approval_id") or s.source_record_id or "")
+            exp = _parse_iso(d.get("expire_date"))
+            approved_by_group.setdefault(s.group, []).append((s.date, exp, aid))
+        elif s.type == "stro_license_active" and s.date is not None:
+            active_stro_dates.append(s.date)
+        elif s.type == "code_violation_closed":
+            cid = str(d.get("case_id") or s.source_record_id or "")
+            if cid:
+                closed_cases[cid] = s.date
+
+    live_stalled_ids: set[str] = set()
+    kept_after_stalled: list[Sig] = []
+    for s in candidates:
+        if s.type == "permit_stalled":
+            d = s.details or {}
+            stalled_aid = str(d.get("approval_id") or s.source_record_id or "")
+            stalled_dt = s.date or _parse_iso(d.get("expire_date"))
+            superseded = False
+            for iss_dt, exp_dt, aid in approved_by_group.get(s.group, ()):
+                if aid and stalled_aid and aid == stalled_aid:
+                    continue
+                if stalled_dt and iss_dt and iss_dt >= stalled_dt:
+                    superseded = True
+                    break
+                if as_of is not None and exp_dt is not None and exp_dt >= as_of and (iss_dt is None or stalled_dt is None or iss_dt <= as_of):
+                    superseded = True
+                    break
+            if superseded:
+                continue
+            if stalled_aid:
+                live_stalled_ids.add(stalled_aid)
+        kept_after_stalled.append(s)
+
+    out: list[Sig] = []
+    for s in kept_after_stalled:
+        d = s.details or {}
+        if s.type == "permit_approved":
+            aid = str(d.get("approval_id") or s.source_record_id or "")
+            if aid and aid in live_stalled_ids:
+                continue
+        elif s.type == "stro_license_removed":
+            if s.date is not None and any(ad >= s.date for ad in active_stro_dates):
+                continue
+        elif s.type == "code_violation_open":
+            cid = str(d.get("case_id") or s.source_record_id or "")
+            if cid and cid in closed_cases:
+                c_dt = closed_cases[cid]
+                if c_dt is None or s.date is None or c_dt >= s.date:
+                    continue
         out.append(s)
     return out
 
@@ -645,11 +758,122 @@ def reason_text(components: Sequence[Mapping[str, Any]], cfg: Mapping[str, Any])
 # ---------------------------------------------------------------------------------------
 # one parcel
 # ---------------------------------------------------------------------------------------
+
+def compute_persona_scores(base_score: int, components: Sequence[Mapping[str, Any]],
+                           matches: Sequence[str], parcel: Optional[Mapping[str, Any]],
+                           owner: Optional[Owner], as_of: date) -> dict[str, int]:
+    """Deterministic 0-100 sub-scores tailored to 4 real estate personas using real public + Assessor + ATTOM facts."""
+    p = parcel or {}
+    by_key = {str(c.get("key")): float(c.get("contribution") or 0.0) for c in components}
+    match_set = set(matches)
+
+    lot = float(p.get("lot_sqft") or 0.0)
+    med_lot = float(p.get("area_median_lot_sqft") or 0.0)
+    living = float(p.get("living_sqft") or 0.0)
+    asr_impr = float(p.get("asr_impr") or 0.0)
+    asr_total = float(p.get("asr_total") or 0.0)
+    area_med_asr = float(p.get("area_median_asr_total") or 0.0)
+    units = int(p.get("unit_qty") or 0)
+    year_built = p.get("year_built")
+    doc_date = p.get("last_recorded_doc_date")
+    occ = str(p.get("owner_occ") or "").upper()
+
+    impr_ratio = (asr_impr / asr_total) if asr_total > 0 else None
+    far = (living / lot) if (lot > 0 and living > 0) else None
+    lot_ratio = (lot / med_lot) if (lot > 0 and med_lot > 0) else None
+    prop13_ratio = (asr_total / area_med_asr) if (asr_total > 0 and area_med_asr > 0) else None
+    doc_years = ((as_of - doc_date).days / 365.25) if isinstance(doc_date, date) and doc_date <= as_of else 0.0
+
+    # 1. Listing Agent (seller timing, prep, equity/Prop 13 tenure, life-event/exit triggers)
+    agent = base_score * 0.65
+    agent += by_key.get("permit_approved:pre_sale_prep", 0.0) * 0.85
+    agent += by_key.get("stro_license_removed", 0.0) * 0.60
+    agent += by_key.get("tax_default", 0.0) * 0.45
+    agent += by_key.get("notice_of_default", 0.0) * 0.55
+    agent += by_key.get("owner:years_owned", 0.0) * 0.60
+    if "quiet_inheritance" in match_set:
+        agent += 22.0
+    if "downsizer" in match_set:
+        agent += 15.0
+    if prop13_ratio is not None and prop13_ratio <= 0.45:
+        agent += 14.0
+    elif prop13_ratio is not None and prop13_ratio <= 0.65:
+        agent += 8.0
+    if doc_years >= 20 and "owner:years_owned" not in by_key:
+        agent += 10.0
+
+    # 2. Flipper (distress, friction, stalled remodels, fixer/teardown improvement ratio, older stock)
+    flipper = 0.0
+    flipper += by_key.get("tax_default", 0.0) * 1.15
+    flipper += by_key.get("notice_of_default", 0.0) * 1.15
+    flipper += by_key.get("code_violation_open", 0.0) * 1.10
+    flipper += by_key.get("permit_stalled", 0.0) * 1.25
+    flipper += by_key.get("stro_license_removed", 0.0) * 0.55
+    flipper += by_key.get("owner:absentee", 0.0) * 0.70 + by_key.get("owner:out_of_state", 0.0) * 0.85
+    if impr_ratio is not None and impr_ratio < 0.25:
+        flipper += 20.0
+    elif impr_ratio is not None and impr_ratio < 0.35:
+        flipper += 10.0
+    if year_built and int(year_built) <= 1975:
+        flipper += 10.0
+    if prop13_ratio is not None and prop13_ratio <= 0.45:
+        flipper += 12.0
+    if "quiet_inheritance" in match_set:
+        flipper += 18.0
+
+    # 3. Developer (upzoning, oversized/under-built lots, teardown ratio, demo/ADU velocity)
+    dev = 0.0
+    dev += by_key.get("sb9_lot_split_estimate", 0.0) * 2.20
+    dev += by_key.get("sb79_transit_estimate", 0.0) * 2.00
+    dev += by_key.get("permit_approved:demolition_lot_split", 0.0) * 1.10
+    dev += by_key.get("permit_approved:adu", 0.0) * 0.85
+    dev += by_key.get("permit_stalled", 0.0) * 0.85
+    if lot_ratio is not None and lot_ratio >= 1.5:
+        dev += 22.0
+    elif lot_ratio is not None and lot_ratio >= 1.25:
+        dev += 12.0
+    if far is not None and lot >= 5000 and far < 0.22:
+        dev += 20.0
+    elif far is not None and lot >= 4500 and far < 0.30:
+        dev += 10.0
+    if impr_ratio is not None and impr_ratio < 0.25:
+        dev += 18.0
+    if prop13_ratio is not None and prop13_ratio <= 0.50:
+        dev += 8.0
+
+    # 4. Investor (multi-unit yield, STR exit/active, ADU upside, tired/absentee/portfolio owners)
+    inv = 0.0
+    if units >= 5:
+        inv += 30.0
+    elif units >= 2:
+        inv += 22.0
+    inv += by_key.get("stro_license_removed", 0.0) * 1.10
+    inv += by_key.get("stro_license_active", 0.0) * 2.40
+    inv += by_key.get("permit_approved:adu", 0.0) * 1.00
+    inv += by_key.get("code_violation_open", 0.0) * 0.80
+    inv += by_key.get("tax_default", 0.0) * 0.80
+    inv += by_key.get("owner:absentee", 0.0) * 1.00 + by_key.get("owner:out_of_state", 0.0) * 1.10
+    inv += by_key.get("owner:portfolio_owner_multi", 0.0) * 2.20
+    if occ != "Y" and "owner:absentee" not in by_key and "owner:out_of_state" not in by_key and units >= 2:
+        inv += 10.0
+    if "tired_landlord" in match_set:
+        inv += 18.0
+
+    return {
+        "agent": min(100, round_half_up(max(0.0, agent))),
+        "flipper": min(100, round_half_up(max(0.0, flipper))),
+        "developer": min(100, round_half_up(max(0.0, dev))),
+        "investor": min(100, round_half_up(max(0.0, inv))),
+    }
+
+
 def score_parcel(signals: Sequence[Sig], owner: Optional[Owner], cfg: Mapping[str, Any], as_of: date,
                  snapshot_dates: Mapping[str, date], equity_cutoff: Optional[float],
                  loaded_data: Sequence[str] = (),
-                 parcel: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
-    eff = effective_signals(signals, cfg, snapshot_dates)
+                 parcel: Optional[Mapping[str, Any]] = None,
+                 last_arm_length_sale: Optional[date] = None) -> dict[str, Any]:
+    eff = effective_signals(signals, cfg, snapshot_dates, as_of=as_of,
+                            last_arm_length_sale=last_arm_length_sale)
     comps = signal_components(eff, cfg, as_of) + owner_components(owner, cfg, as_of, equity_cutoff)
     res = compute_score(comps, cfg)
     matches = match_recipes(eff, owner, cfg, as_of, loaded_data, parcel)
@@ -659,4 +883,5 @@ def score_parcel(signals: Sequence[Sig], owner: Optional[Owner], cfg: Mapping[st
         "recipe_matches": matches, "primary_recipe": primary_recipe(matches, matches, cfg, comps),
         "uses_sample_data": any(c["is_sample"] for c in comps),
         "reason_text": reason_text(comps, cfg), "model_version": cfg["model_version"],
+        "persona_scores": compute_persona_scores(res["score"], comps, matches, parcel, owner, as_of),
     }

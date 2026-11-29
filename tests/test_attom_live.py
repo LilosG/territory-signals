@@ -5,6 +5,7 @@ call and spends $0.00.
 """
 from __future__ import annotations
 
+
 import json
 from datetime import date
 from pathlib import Path
@@ -151,8 +152,9 @@ def test_hybrid_enrichment_writes_real_rows_and_keeps_labeled_sample_fallback(db
         "values ('9999999999','Sample Owner 9999','1 Sample Ln',true,false,false,'2001-01-01',false,"
         "1000000,500000,'sample',true,%s)", (AS_OF,))
 
-    client = load_client("kaiser-team")
-    assert client.owner_data_provider == "hybrid"
+    live_client = load_client("kaiser-team")
+    assert live_client.owner_data_provider in ("attom", "hybrid")
+    client = live_client.model_copy(update={"owner_data_provider": "hybrid"})
     result = enrich_owners(db, client, limit=6, max_calls=50, as_of=AS_OF, fetcher=fixture_fetcher())
 
     assert result.selected == 6                              # deterministic APN order, 9999999999 left out

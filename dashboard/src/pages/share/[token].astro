@@ -9,7 +9,16 @@ import { fmtNum } from '../../lib/format';
 export const prerender = false;
 
 const reader = await createShareReader(supabaseConfigured() ? anonClient() : null);
-const page = await reader.getSharePage(Astro.params.token ?? '');
+const token = Astro.params.token ?? '';
+const page = await reader.getSharePage(token);
+if (page && supabaseConfigured()) {
+  try {
+    await anonClient().rpc('record_share_view', {
+      p_token: token,
+      p_user_agent: Astro.request.headers.get('user-agent') ?? '',
+    });
+  } catch { /* never block page render on view logging */ }
+}
 if (!page) Astro.response.status = 404;
 // Property facts only. The page type has no owner, address, equity, mortgage, sales or distress field to show.
 const estimates = (page?.upzoning_estimates ?? []).map((t) => (SIGNAL_TYPES[t] ?? t).replace(/ \(estimated\)$/, ''));

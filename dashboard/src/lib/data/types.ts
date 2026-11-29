@@ -150,6 +150,7 @@ export interface Score {
   primary_recipe: string | null;
   model_version: string;
   uses_sample_data: boolean;
+  persona_scores?: PersonaScores | null;
   scored_at: IsoTimestamp;
   created_at: IsoTimestamp;
 }
@@ -257,7 +258,7 @@ export interface AiStatus { tasks: AiTaskRow[]; monthly_budget_usd: number; cost
 
 export interface LeadSummary {
   parcel: { apn: string; situs_address: string | null; neighborhood: string | null };
-  score: { score: number; reason_text: string | null; recipe_matches: string[]; primary_recipe: string | null; model_version: string; scored_at: IsoTimestamp; uses_sample_data: boolean };
+  score: { score: number; reason_text: string | null; recipe_matches: string[]; primary_recipe: string | null; model_version: string; scored_at: IsoTimestamp; uses_sample_data: boolean; persona_scores?: PersonaScores | null };
   owner: { owner_name: string | null; is_sample: boolean; last_sale_date: IsoDate | null; est_equity: number | null; est_value?: number | null; absentee: boolean | null; out_of_state: boolean | null } | null;
   /** Whole years since the current owner's tenure started (owners.last_sale_date). */
   years_owned: number | null;
@@ -275,6 +276,8 @@ export interface LeadSummary {
 }
 
 export type LeadSort = 'score' | 'recent' | 'lot' | 'address';
+export type LeadPersona = 'agent' | 'flipper' | 'developer' | 'investor';
+export type PersonaScores = Partial<Record<LeadPersona, number>>;
 export interface LeadFilters {
   recipe?: string;
   signalGroup?: string;
@@ -286,6 +289,7 @@ export interface LeadFilters {
   /** Saved view "New this week": a selling-relevant event dated in the last 7 days. */
   isNew?: boolean;
   sort?: LeadSort;
+  persona?: LeadPersona;
 }
 export interface LeadPage { items: LeadSummary[]; total: number; page: number; pageSize: number }
 

@@ -148,7 +148,7 @@ def test_scoring_applies_the_rule_from_sales_history(db):
 def test_owner_load_appends_a_corrected_row_and_skips_identical_ones(db):
     add_territory(db)
     parcel(db, "3100000003", n=3)
-    client = load_client("kaiser-team")
+    client = load_client("kaiser-team").model_copy(update={"owner_data_provider": "sample"})
     first = load_owner_layer(db, client, AS_OF)
     assert first["owners_inserted"] == 1
     again = load_owner_layer(db, client, AS_OF)
@@ -183,7 +183,7 @@ def test_loader_records_each_transfer_as_an_ownership_transfer_signal(db):
     add_territory(db)
     for i in range(1, 400):
         parcel(db, f"33{i:08d}", n=i % 50)
-    client = load_client("kaiser-team")
+    client = load_client("kaiser-team").model_copy(update={"owner_data_provider": "sample"})
     res = load_owner_layer(db, client, AS_OF)
     n = db.execute("select count(*) from sales_history where doc_type <> 'grant deed'").fetchone()[0]
     assert n > 10 and res["transfer_signals"] == n

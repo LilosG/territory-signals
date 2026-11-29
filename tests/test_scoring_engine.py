@@ -42,7 +42,7 @@ def score(signals=(), own=None, snap=None, cutoff=None, data=()):
 
 # ---- config ------------------------------------------------------------------------------
 def test_config_matches_the_spec():
-    assert CFG["model_version"] == "v0.7-attom"
+    assert CFG["model_version"] == "v0.8-lifecycle"
     s = CFG["signals"]
     assert (s["tax_default"]["weight"], s["tax_default"]["half_life_days"]) == (40, 365)
     assert (s["code_violation_open"]["weight"], s["code_violation_open"]["half_life_days"],

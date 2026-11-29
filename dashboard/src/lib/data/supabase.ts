@@ -34,7 +34,7 @@ const PARCEL_DETAIL_COLS = `${PARCEL_COLS},geom`;
 function toLead(r: Row, now: Date): LeadSummary {
   return {
     parcel: { apn: r.apn, situs_address: titleAddress(r.situs_address) || null, neighborhood: r.neighborhood },
-    score: { score: r.score, reason_text: r.reason_text, recipe_matches: r.recipe_matches ?? [], primary_recipe: r.primary_recipe, model_version: r.model_version, scored_at: r.scored_at, uses_sample_data: r.uses_sample_data },
+    score: { score: r.score, reason_text: r.reason_text, recipe_matches: r.recipe_matches ?? [], primary_recipe: r.primary_recipe, model_version: r.model_version, scored_at: r.scored_at, uses_sample_data: r.uses_sample_data, persona_scores: r.persona_scores ?? null },
     owner: r.owner_name !== null || r.owner_as_of ? { owner_name: r.owner_name, is_sample: !!r.owner_is_sample, last_sale_date: r.last_sale_date, est_equity: r.est_equity, est_value: r.est_value != null ? Number(r.est_value) : null, absentee: r.absentee ?? null, out_of_state: r.out_of_state ?? null } : null,
     years_owned: yearsSince(r.last_sale_date, now),
     lot_sqft: r.lot_sqft != null ? Number(r.lot_sqft) : null,
@@ -197,7 +197,7 @@ export function supabaseProvider(db: SupabaseClient, mark: MarkSample, territory
       const rows = must(await db.rpc('leads_list', {
         ...rpcArgs(filters),
         p_status: filters.status ?? null, p_new: !!filters.isNew, p_sort: filters.sort ?? 'score',
-        p_limit: pageSize, p_offset: (page - 1) * pageSize,
+        p_limit: pageSize, p_offset: (page - 1) * pageSize, p_persona: filters.persona ?? null,
       }), 'leads_list') as Row[];
       const t = now();
       const items = rows.map((r) => toLead(r, t));
@@ -281,6 +281,16 @@ export function supabaseProvider(db: SupabaseClient, mark: MarkSample, territory
       const briefRow = (await aiRows('lead_brief', [apn]))[0];
       const bo = briefRow?.output as Row | undefined;
       const portfolioBy = await portfolios([apn]);
+      const rawEvents = must(events, 'signals') as LeadDetail['signals'];
+      const cleanSales = sl.filter((s) => {
+        const k = String(s.doc_type ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+        const fin = ['stand alone finance', 'construction loan/financing', 'construction loan', 'refinance', 'mortgage', 'deed of trust', 'line of credit', 'heloc', 'subordination', 'assignment of mortgage', 'reconveyance', 'release', 'cr', 'corrective deed', 'correction deed'];
+        const nom = ['nominal/quit claim', 'quit claim', 'quitclaim', 'quit claim deed', 'quitclaim deed', 'interspousal transfer', 'interspousal transfer deed', 'interspousal transfer grant deed', 'intrafamily transfer'];
+        if (fin.includes(k)) return false;
+        if (nom.includes(k) && (s.sale_price == null || Number(s.sale_price) <= 1000)) return false;
+        return true;
+      });
+      const filtered = filterLifecycleSignals(rawEvents, ctx, cleanSales, o, now().toISOString());
       return {
         ai_brief: briefRow && bo ? { headline: bo.headline, summary: bo.summary, claims: bo.claims ?? [], suggested_angle: bo.suggested_angle, uses_sample: !!briefRow.uses_sample, model: briefRow.model, created_at: briefRow.created_at } : null,
         portfolio: portfolioBy.get(apn) ?? null,
@@ -289,10 +299,10 @@ export function supabaseProvider(db: SupabaseClient, mark: MarkSample, territory
         score_items: scoreItems(sc.components),
         owner: o as LeadDetail['owner'],
         years_owned: yearsSince(o?.last_sale_date, now()),
-        sales: sl as LeadDetail['sales'],
-        signals: must(events, 'signals') as LeadDetail['signals'],
-        signal_total: count(events, 'signals'),
-        sensitive_signals: ctx.filter((s) => (SENSITIVE_TYPES as readonly string[]).includes(s.signal_type)),
+        sales: cleanSales as LeadDetail['sales'],
+        signals: filtered.events,
+        signal_total: filtered.events.length,
+        sensitive_signals: filtered.sensitive,
         trait_signals: latestOf(TRAIT_TYPES),
         outreach: out,
         stage_events: must(stages, 'stage events') as LeadDetail['stage_events'],
@@ -532,4 +542,123 @@ export function supabaseShareReader(anon: SupabaseClient): SharePageReader {
       };
     },
   };
+}
+
+
+function filterLifecycleSignals(
+  events: LeadDetail['signals'],
+  ctx: LeadDetail['signals'],
+  sales: Row[],
+  owner: Row | null,
+  asOfIso: string,
+): { events: LeadDetail['signals']; sensitive: LeadDetail['signals'] } {
+  const norm = (v: unknown) => String(v ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const transfers = new Set([
+    'transfer on death deed', 'deed of distribution', "executor's deed", 'executor deed',
+    "administrator's deed", 'administrator deed', 'affidavit of death', 'affidavit of death of joint tenant',
+    'certificate of death', 'trust transfer', 'trust transfer deed', "trustee's deed", 'trustee deed',
+    'certification of trust', 'probate',
+  ]);
+  const financing = new Set([
+    'stand alone finance', 'construction loan/financing', 'construction loan', 'refinance', 'mortgage',
+    'deed of trust', 'line of credit', 'heloc', 'subordination', 'assignment of mortgage',
+    'reconveyance', 'release', 'cr', 'corrective deed', 'correction deed',
+  ]);
+  const nominal = new Set([
+    'nominal/quit claim', 'quit claim', 'quitclaim', 'quit claim deed', 'quitclaim deed',
+    'interspousal transfer', 'interspousal transfer deed', 'interspousal transfer grant deed', 'intrafamily transfer',
+  ]);
+  const isNonSale = (doc: unknown, price: unknown) => {
+    const k = norm(doc);
+    if (financing.has(k)) return true;
+    if (nominal.has(k)) return price == null || Number(price) <= 1000;
+    return false;
+  };
+
+  const today = asOfIso.slice(0, 10);
+  const armDates = sales
+    .filter((s) => s.sale_date && s.sale_date <= today && !transfers.has(norm(s.doc_type)) && !isNonSale(s.doc_type, s.sale_price))
+    .map((s) => String(s.sale_date).slice(0, 10));
+  const lastTransfer = sales
+    .filter((s) => s.sale_date && transfers.has(norm(s.doc_type)))
+    .map((s) => String(s.sale_date).slice(0, 10))
+    .sort()
+    .at(-1);
+  if (owner?.last_sale_date && !owner.is_sample) {
+    const od = String(owner.last_sale_date).slice(0, 10);
+    if (od <= today && od !== lastTransfer) armDates.push(od);
+  }
+  const saleEpoch = armDates.sort().at(-1) ?? null;
+
+  const afterEpoch = (s: LeadDetail['signals'][number]) =>
+    !saleEpoch || !s.signal_date || s.signal_date.slice(0, 10) >= saleEpoch;
+
+  const candEvents = events.filter((s) => (!s.signal_date || s.signal_date.slice(0, 10) <= today) && afterEpoch(s));
+  const candSens = ctx.filter(
+    (s) => (SENSITIVE_TYPES as readonly string[]).includes(s.signal_type) && (!s.signal_date || s.signal_date.slice(0, 10) <= today) && afterEpoch(s),
+  );
+
+  const stalledAids = new Set(
+    candEvents
+      .filter((s) => s.signal_type === 'permit_stalled' && s.details?.approval_id)
+      .map((s) => String(s.details!.approval_id).trim()),
+  );
+  const activeApprovals = candEvents.filter(
+    (s) => s.signal_type === 'permit_approved' && (!s.details?.approval_id || !stalledAids.has(String(s.details.approval_id).trim())),
+  );
+  const projGroups = new Set(['remodel_addition', 'adu', 'demolition_lot_split']);
+
+  const suppressedStalledIds = new Set<string>();
+  for (const st of candEvents) {
+    if (st.signal_type !== 'permit_stalled') continue;
+    const stAid = String(st.details?.approval_id ?? '').trim();
+    const stProj = String(st.details?.project_id ?? '').trim();
+    const stIssue = st.details?.issue_date ? String(st.details.issue_date).slice(0, 10) : null;
+    for (const ap of activeApprovals) {
+      const apAid = String(ap.details?.approval_id ?? '').trim();
+      if (stAid && apAid && stAid === apAid) continue;
+      const apProj = String(ap.details?.project_id ?? '').trim();
+      const scopeOk = ap.signal_group === st.signal_group || (!!stProj && stProj === apProj && projGroups.has(ap.signal_group));
+      if (!scopeOk) continue;
+      const newer = !!ap.signal_date && !!st.signal_date && ap.signal_date >= st.signal_date;
+      const exp = ap.details?.expire_date ? String(ap.details.expire_date).slice(0, 10) : null;
+      const openNow = !ap.details?.close_date && !!exp && exp >= today && !!ap.signal_date && (!stIssue || ap.signal_date >= stIssue);
+      if (newer || openNow) {
+        suppressedStalledIds.add(st.id);
+        break;
+      }
+    }
+  }
+
+  const activeStroDates = ctx
+    .filter((s) => s.signal_type === 'stro_license_active' && s.signal_date)
+    .map((s) => s.signal_date!.slice(0, 10))
+    .sort();
+  const latestActiveStro = activeStroDates.at(-1) ?? null;
+
+  const closedCases = candEvents.filter((s) => s.signal_type === 'code_violation_closed');
+
+  const finalEvents = candEvents.filter((s) => {
+    if (s.signal_type === 'permit_stalled' && suppressedStalledIds.has(s.id)) return false;
+    if (s.signal_type === 'permit_approved') {
+      const aid = String(s.details?.approval_id ?? '').trim();
+      if (aid && stalledAids.has(aid)) return false;
+    }
+    if (s.signal_type === 'stro_license_removed' && latestActiveStro && (!s.signal_date || latestActiveStro >= s.signal_date.slice(0, 10))) {
+      return false;
+    }
+    return true;
+  });
+
+  const finalSens = candSens.filter((s) => {
+    if (s.signal_type !== 'code_violation_open') return true;
+    const oCase = String(s.details?.case_id ?? '').trim();
+    return !closedCases.some((cl) => {
+      const cCase = String(cl.details?.case_id ?? '').trim();
+      if (oCase && cCase) return oCase === cCase;
+      return !oCase && !cCase && !!cl.signal_date && !!s.signal_date && cl.signal_date >= s.signal_date;
+    });
+  });
+
+  return { events: finalEvents, sensitive: finalSens };
 }

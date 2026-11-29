@@ -232,9 +232,27 @@ export const signalTypeLabel = (t: string) => sentenceCase(SIGNAL_TYPES[t] ?? t)
 
 /* ── transfers ── */
 const TRANSFER_DOCS = new Set([
-  'transfer on death deed', 'deed of distribution', "executor's deed", 'affidavit of death of joint tenant',
-  'certificate of death', 'trust transfer deed', "trustee's deed", 'certification of trust',
+  'transfer on death deed', 'deed of distribution', "executor's deed", 'executor deed',
+  "administrator's deed", 'administrator deed', 'affidavit of death', 'affidavit of death of joint tenant',
+  'certificate of death', 'trust transfer', 'trust transfer deed', "trustee's deed", 'trustee deed',
+  'certification of trust', 'probate',
 ]);
+const NON_SALE_FINANCING_DOCS = new Set([
+  'stand alone finance', 'construction loan/financing', 'construction loan', 'refinance', 'mortgage',
+  'deed of trust', 'line of credit', 'heloc', 'subordination', 'assignment of mortgage',
+  'reconveyance', 'release', 'cr', 'corrective deed', 'correction deed',
+]);
+const NOMINAL_QUITCLAIM_DOCS = new Set([
+  'nominal/quit claim', 'quit claim', 'quitclaim', 'quit claim deed', 'quitclaim deed',
+  'interspousal transfer', 'interspousal transfer deed', 'interspousal transfer grant deed', 'intrafamily transfer',
+]);
+export function isNonSaleDoc(t: string | null | undefined, price?: number | null): boolean {
+  const k = (t ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+  if (!k) return false;
+  if (NON_SALE_FINANCING_DOCS.has(k)) return true;
+  if (NOMINAL_QUITCLAIM_DOCS.has(k)) return price == null || price <= 1000;
+  return false;
+}
 /** A recorded document type for display: transfers by death, trust or inheritance read "Ownership transfer" (no death wording). */
 export function docTypeLabel(t: string | null | undefined): string | null {
   const k = (t ?? '').toLowerCase().replace(/\s+/g, ' ').trim();

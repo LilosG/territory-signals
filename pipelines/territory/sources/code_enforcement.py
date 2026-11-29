@@ -31,6 +31,13 @@ from territory.sources.base import (
 )
 
 URL = "https://seshat.datasd.org/code_enforcement_violations/code_enf_past_3_yr_datasd.csv"
+GID_OPEN_URL = "https://seshat.datasd.org/get_it_done_reports/get_it_done_requests_open_datasd.csv"
+GID_CLOSED_URL = "https://seshat.datasd.org/get_it_done_reports/get_it_done_requests_closed_2026_datasd.csv"
+GID_ENFORCEMENT_TYPES = {"dsd", "code enforcement"}
+GID_ENFORCEMENT_SERVICES = {
+    "stro violation", "code enforcement", "environmental services code compliance",
+    "construction without permit", "zoning violation", "building violation", "vegetation encroachment",
+}
 CLOSED_WINDOW_DAYS = 180
 DROP_FIELDS = {
     "investigator_name", "investigator_phone_number", "investigator_email_address",
@@ -144,6 +151,44 @@ class CodeEnforcementAdapter(SourceAdapter):
         self.notes["excluded: outside territory"] = outside
         self.notes["excluded: in territory but no parcel found"] = unplaceable
         self.notes["matched by"] = {k: v for k, v in methods.items() if v}
+        # When running live (no explicit fixture file injected), also ingest active DSD / Code Compliance
+        # cases from the daily-updated City of San Diego Get It Done enforcement feeds.
+        if not self.ctx.local_files.get("code_enforcement"):
+            gid_matched = 0
+            for gid_key, gid_url in (("gid_open", GID_OPEN_URL), ("gid_closed", GID_CLOSED_URL)):
+                try:
+                    gpath = download(f"{self.source_key}_{gid_key}", gid_url, run_date=self.ctx.run_date)
+                except Exception:
+                    continue
+                with open(gpath, newline="", encoding="utf-8", errors="replace") as gfh:
+                    for grow in csv.DictReader(gfh):
+                        rec_type = str(grow.get("case_record_type") or "").strip().lower()
+                        svc_name = str(grow.get("service_name") or "").strip().lower()
+                        if rec_type not in GID_ENFORCEMENT_TYPES and svc_name not in GID_ENFORCEMENT_SERVICES:
+                            continue
+                        cid = f"GID-{str(grow.get('service_request_id') or '').strip()}"
+                        if cid == "GID-" or cid in self._match:
+                            continue
+                        lat, lon = _float(grow.get("lat")), _float(grow.get("lng"))
+                        m = self._match_record(None, lat, lon)
+                        if m is None or not m.apn:
+                            continue
+                        self._match[cid] = m
+                        gid_matched += 1
+                        methods[m.method or "spatial"] += 1
+                        desc = " - ".join(x for x in (grow.get("service_name"), grow.get("service_name_detail")) if x)
+                        yield RawRecord(self.source_key, cid, {
+                            "case_id": cid, "apn": m.apn,
+                            "address_street": grow.get("street_address"),
+                            "case_source": grow.get("case_origin") or "Get It Done",
+                            "description": clean_description(desc) or "Code Compliance",
+                            "date_open": str(grow.get("date_requested") or "")[:10] or None,
+                            "date_closed": str(grow.get("date_closed") or "")[:10] or None,
+                            "close_reason": grow.get("status"),
+                            "workgroup": grow.get("case_record_type") or "DSD",
+                            "lat": lat, "lng": lon,
+                        })
+            self.notes["live_gid_enforcement_matched"] = gid_matched
         if self._fallback_note:
             self.notes["fallback reason"] = self._fallback_note
 

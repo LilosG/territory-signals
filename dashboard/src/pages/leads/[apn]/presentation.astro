@@ -1,19 +1,19 @@
 ---
 export const prerender = false;
 import PrintShell from '../../../components/ui/PrintShell.astro';
-import FactList from '../../../components/ui/FactList.astro';
 import SignalTimeline from '../../../components/ui/SignalTimeline.astro';
 import EstimateBadge from '../../../components/ui/EstimateBadge.astro';
 import SampleDataBadge from '../../../components/ui/SampleDataBadge.astro';
+import ParcelAerial from '../../../components/map/ParcelAerial.astro';
 import { landUseLabel } from '../../../data/landUse';
 import { brand } from '../../../config/brand';
 import { fmtApn, fmtNum, fmtDate, fmtUsd, fmtUsdCompact } from '../../../lib/format';
 import { momentum, netProceedsRange, SELLING_COST_RANGE } from '../../../lib/present';
 
 /**
- * Seller Consultation Dossier: a print-ready (A4/Letter, @media print) summary for the conversation with the owner.
- * Everything here is stored data or deterministic arithmetic: no AI. Financial figures are estimates and say so; figures that rest
- * on sample owner data say that too. It carries no owner name, mailing address, mortgage balance or sensitive records.
+ * Seller Consultation Dossier: executive print-ready (Letter/A4, @media print) listing consultation brief.
+ * Deterministic data only (no AI). Financial figures are labeled as estimates; never prints owner name,
+ * mailing address, exact mortgage balance or sensitive distress/life-event records.
  */
 const lead = await Astro.locals.data.getLead(Astro.params.apn ?? '');
 if (!lead) return new Response('Not found', { status: 404 });
@@ -21,108 +21,324 @@ const p = lead.parcel;
 const owner = lead.owner;
 const hood = p.neighborhood ?? 'All';
 const trends = await Astro.locals.data.getTrends(hood);
-const publicSignals = lead.signals.filter((s) => ['permit_approved', 'sb9_lot_split_estimate', 'sb79_transit_estimate', 'stro_license_active', 'stro_license_removed'].includes(s.signal_type));
+const publicSignals = lead.signals.filter((s) =>
+  ['permit_approved', 'sb9_lot_split_estimate', 'sb79_transit_estimate', 'stro_license_active', 'stro_license_removed'].includes(s.signal_type)
+);
 
 const metric = (k: string) => trends.metrics.find((m) => m.key === k);
+const full6 = trends.months.filter((m) => m !== trends.partial_month).slice(-6);
+const full3 = full6.slice(-3);
+
+const monthlyBars = (k: string) => {
+  const s = metric(k)?.series ?? [];
+  const pts = full6.map((mo) => ({
+    month: mo,
+    val: s.reduce((acc, ser) => acc + (ser.points.find((pt) => pt.month === mo)?.value ?? 0), 0),
+  }));
+  const max = Math.max(1, ...pts.map((x) => x.val));
+  return pts.map((x) => ({ ...x, h: Math.max(3, Math.round((x.val / max) * 28)) }));
+};
+
 const tiles = [
-  { key: 'permits', label: 'Permits that matter for selling', unit: 'approved, last 3 full months', m: momentum(metric('permits'), trends.months, trends.partial_month), sample: !!metric('permits')?.is_sample },
-  { key: 'turnover', label: 'Home sales', unit: 'closed, last 3 full months', m: momentum(metric('turnover'), trends.months, trends.partial_month), sample: !!metric('turnover')?.is_sample },
-  { key: 'str_lost', label: 'Short-term rental licenses removed', unit: 'last 3 full months', m: momentum(metric('str_lost'), trends.months, trends.partial_month), sample: !!metric('str_lost')?.is_sample },
-].filter((t) => t.m);
-// Upzoning screens for this neighborhood (parcel counts; estimated), from the trends' grouped bars.
-const upzoning = (metric('upzoning')?.series ?? []).map((s) => ({ label: s.label, n: s.points.find((pt) => pt.month === hood)?.value ?? 0 })).filter((u) => u.n > 0);
-// Recent permits by type around the neighborhood: the last 3 full months, only types that moved.
-const full = trends.months.filter((m) => m !== trends.partial_month).slice(-3);
-const permitMix = (metric('permits')?.series ?? []).map((s) => ({ label: s.label, n: s.points.filter((pt) => full.includes(pt.month)).reduce((t, pt) => t + pt.value, 0) })).filter((x) => x.n > 0).sort((a, b) => b.n - a.n);
+  { key: 'permits', label: 'Permits that matter for selling', unit: 'approved, last 3 full months', m: momentum(metric('permits'), trends.months, trends.partial_month), sample: !!metric('permits')?.is_sample, bars: monthlyBars('permits') },
+  { key: 'turnover', label: 'Home sales', unit: 'closed, last 3 full months', m: momentum(metric('turnover'), trends.months, trends.partial_month), sample: !!metric('turnover')?.is_sample, bars: monthlyBars('turnover') },
+  { key: 'str_lost', label: 'Short-term rental licenses removed', unit: 'last 3 full months', m: momentum(metric('str_lost'), trends.months, trends.partial_month), sample: !!metric('str_lost')?.is_sample, bars: monthlyBars('str_lost') },
+].filter((t) => t.m && !(t.key === 'turnover' && t.m.recent === 0 && t.m.prior < 10));
+
+const upzoning = (metric('upzoning')?.series ?? [])
+  .map((s) => ({ label: s.label, n: s.points.find((pt) => pt.month === hood)?.value ?? 0 }))
+  .filter((u) => u.n > 0);
+
+const permitMix = (metric('permits')?.series ?? [])
+  .map((s) => ({ label: s.label, n: s.points.filter((pt) => full3.includes(pt.month)).reduce((t, pt) => t + pt.value, 0) }))
+  .filter((x) => x.n > 0)
+  .sort((a, b) => b.n - a.n);
+const maxPermit = Math.max(1, ...permitMix.map((x) => x.n));
+
+const hasSb9 = publicSignals.some((s) => s.signal_type === 'sb9_lot_split_estimate');
+const hasSb79 = publicSignals.some((s) => s.signal_type === 'sb79_transit_estimate');
+const hasActiveStr = publicSignals.some((s) => s.signal_type === 'stro_license_active');
 
 const ownerSample = !!owner?.is_sample;
 const net = netProceedsRange(owner?.est_value, owner?.est_equity);
 const noMortgage = owner ? owner.mortgage_open === false : false;
 const asOf = fmtDate(new Date().toISOString());
 const pct = (n: number | null) => (n == null ? '' : `${n > 0 ? '+' : ''}${n}%`);
+
+// Waterfall percentages for the print-safe SVG equity breakdown bar
+const val = owner?.est_value ?? 0;
+const eq = owner?.est_equity ?? 0;
+const costMid = val > 0 ? val * ((SELLING_COST_RANGE.low + SELLING_COST_RANGE.high) / 2) : 0;
+const netMid = Math.max(0, eq - costMid);
+const mortEst = Math.max(0, val - eq);
+const showBar = val > 0 && owner?.est_equity != null;
+const netW = showBar ? Math.min(600, Math.max(0, Math.round((netMid / val) * 600))) : 0;
+const costW = showBar ? Math.min(600 - netW, Math.max(0, Math.round((costMid / val) * 600))) : 0;
+const mortW = showBar ? Math.max(0, 600 - netW - costW) : 0;
+const netShare = showBar ? Math.round((netMid / val) * 100) : 0;
+const mortShare = showBar ? Math.round((mortEst / val) * 100) : 0;
 ---
 <PrintShell title={`Seller consultation dossier · ${p.situs_address}`} backHref={`/leads/${p.apn}`} backLabel="Back to brief">
-  <article data-dossier-print class="flex flex-col gap-8 print:gap-6">
+  <article data-dossier-print class="flex flex-col gap-7 print:gap-5">
+    <!-- Executive Header -->
     <header class="break-inside-avoid border-b-2 pb-5" style="border-color:var(--color-gold)">
       <div class="flex items-center justify-between gap-4">
-        <p class="flex items-center gap-2.5"><span class="grid h-9 w-9 place-items-center rounded-md bg-hero text-sm font-semibold text-white" aria-hidden="true">{brand.initials}</span><span class="text-sm font-semibold tracking-tight">{brand.name}</span></p>
-        <p class="eyebrow-gold !text-gold-strong">Seller consultation dossier</p>
+        <p class="flex items-center gap-2.5">
+          <span class="grid h-9 w-9 place-items-center rounded-md bg-hero text-sm font-semibold tracking-wide text-white" aria-hidden="true">{brand.initials}</span>
+          <span class="flex flex-col">
+            <span class="text-sm font-semibold tracking-tight text-ink">{brand.name}</span>
+            <span class="text-2xs uppercase tracking-wider text-ink-muted">Private Client Advisory</span>
+          </span>
+        </p>
+        <div class="text-right">
+          <p class="eyebrow-gold !text-gold-strong">Seller Consultation Dossier</p>
+          <p class="mt-0.5 text-xs text-ink-muted">Prepared {asOf}</p>
+        </div>
       </div>
-      <h1 class="mt-5 text-3xl font-semibold tracking-tight">{p.situs_address}</h1>
-      <p class="mt-1 text-base text-ink-muted">{p.neighborhood}, San Diego · APN {fmtApn(p.apn)} · Prepared {asOf}</p>
+
+      <div class="mt-5 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 class="text-3xl font-semibold tracking-tight text-ink">{p.situs_address}</h1>
+          <p class="mt-1 text-sm text-ink-muted">{p.neighborhood}, San Diego · APN {fmtApn(p.apn)}</p>
+        </div>
+        {(hasSb9 || hasSb79 || hasActiveStr) && (
+          <div class="flex flex-wrap gap-1.5">
+            {hasSb9 && <span class="rounded-full border border-gold/40 bg-gold-soft px-2.5 py-0.5 text-2xs font-semibold text-gold-strong">SB 9 Lot-Split Screen (Est.)</span>}
+            {hasSb79 && <span class="rounded-full border border-gold/40 bg-gold-soft px-2.5 py-0.5 text-2xs font-semibold text-gold-strong">SB 79 Transit Zone (Est.)</span>}
+            {hasActiveStr && <span class="rounded-full border border-line-strong bg-sunken px-2.5 py-0.5 text-2xs font-semibold text-ink-muted">Active STR License</span>}
+          </div>
+        )}
+      </div>
     </header>
 
-    <section aria-labelledby="glance-h" class="break-inside-avoid">
-      <h2 id="glance-h" class="t-h2 mb-3">Property at a glance</h2>
-      <FactList items={[
-        { label: 'Zoning', value: p.zoning ?? '—' }, { label: 'Land use', value: landUseLabel(p.land_use) ?? p.land_use ?? '—' },
-        { label: 'Lot size', value: p.lot_sqft ? `${fmtNum(Math.round(p.lot_sqft))} sq ft` : '—' }, { label: 'Year built', value: String(p.year_built ?? '—') },
-      ]} />
+    <!-- Hero Visual: Satellite Parcel Aerial + Property Profile -->
+    <section aria-labelledby="glance-h" class="break-inside-avoid grid grid-cols-1 gap-5 sm:grid-cols-[1.2fr_1fr] print:grid-cols-[1.2fr_1fr]">
+      <div class="overflow-hidden rounded-xl border border-line bg-sunken/40 p-2.5">
+        <ParcelAerial
+          apn={p.apn}
+          address={p.situs_address}
+          neighborhood={p.neighborhood}
+          lotSqft={p.lot_sqft}
+          zoning={p.zoning}
+          score={lead.score.score}
+          centroid={p.centroid}
+          geom={p.geom}
+          height={215}
+          interactive={false}
+          caption={`${p.situs_address ?? fmtApn(p.apn)} · Parcel boundary`}
+        />
+      </div>
+
+      <div class="flex flex-col justify-between rounded-xl border border-line bg-surface p-5">
+        <div>
+          <h2 id="glance-h" class="eyebrow-gold !text-gold-strong">Property at a glance</h2>
+          <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-3.5 text-sm">
+            <div>
+              <dt class="text-2xs uppercase tracking-wider text-ink-muted">Lot size</dt>
+              <dd class="mt-0.5 font-semibold tabular-nums text-ink">{p.lot_sqft ? `${fmtNum(Math.round(p.lot_sqft))} sq ft` : '—'}</dd>
+            </div>
+            <div>
+              <dt class="text-2xs uppercase tracking-wider text-ink-muted">Zoning</dt>
+              <dd class="mt-0.5 font-semibold text-ink">{p.zoning ?? '—'}</dd>
+            </div>
+            <div>
+              <dt class="text-2xs uppercase tracking-wider text-ink-muted">Land use</dt>
+              <dd class="mt-0.5 font-semibold text-ink">{landUseLabel(p.land_use) ?? p.land_use ?? '—'}</dd>
+            </div>
+            <div>
+              <dt class="text-2xs uppercase tracking-wider text-ink-muted">Year built</dt>
+              <dd class="mt-0.5 font-semibold tabular-nums text-ink">{p.year_built ?? '—'}</dd>
+            </div>
+            <div class="col-span-2 border-t border-line pt-3">
+              <dt class="text-2xs uppercase tracking-wider text-ink-muted">Assessor parcel number</dt>
+              <dd class="mt-0.5 font-mono text-xs font-medium text-ink">{fmtApn(p.apn)} · {p.neighborhood}</dd>
+            </div>
+          </dl>
+        </div>
+        <p class="mt-4 border-t border-line pt-2.5 text-2xs text-ink-muted">
+          Verified from San Diego County Assessor &amp; City of San Diego parcel records.
+        </p>
+      </div>
     </section>
 
-    <section aria-labelledby="equity-h" class="break-inside-avoid" data-equity-section>
-      <h2 id="equity-h" class="t-h2 mb-1 flex flex-wrap items-center gap-2">Estimated equity and net proceeds {ownerSample && <SampleDataBadge />}</h2>
-      <p class="mb-3 text-sm text-ink-muted">Estimates for planning the conversation, not an appraisal or an offer.</p>
+    <!-- Estimated Equity & Net Proceeds + Vector SVG Waterfall Bar -->
+    <section aria-labelledby="equity-h" class="break-inside-avoid rounded-xl border border-line bg-surface p-5" data-equity-section>
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 id="equity-h" class="t-h2 flex flex-wrap items-center gap-2">Estimated equity and net proceeds {ownerSample && <SampleDataBadge />}</h2>
+        <span class="text-xs text-ink-muted">Planning estimate · not an appraisal</span>
+      </div>
+
       {owner && owner.est_value != null
         ? (
           <>
-            <div class="grid grid-cols-1 gap-3 sm:grid-cols-3 print:grid-cols-3">
-              <div class="rounded-lg border border-line p-4"><p class="eyebrow">Estimated value</p><p class="mt-1 text-xl font-semibold tabular-nums">{fmtUsd(owner.est_value)} <EstimateBadge /></p></div>
-              <div class="rounded-lg border border-line p-4"><p class="eyebrow">Estimated equity</p><p class="mt-1 text-xl font-semibold tabular-nums">{owner.est_equity != null ? fmtUsd(owner.est_equity) : '—'} {owner.est_equity != null && <EstimateBadge />}</p>{noMortgage && <p class="mt-0.5 text-xs text-ink-muted">No open mortgage on record</p>}</div>
-              <div class="rounded-lg border p-4" style="border-color:var(--color-gold);background:var(--color-gold-soft)" data-net-proceeds><p class="eyebrow">Est. seller net proceeds</p>{net ? <p class="mt-1 text-xl font-semibold tabular-nums">{fmtUsdCompact(net.low)} to {fmtUsdCompact(net.high)} <EstimateBadge /></p> : <p class="mt-1 text-xl font-semibold">—</p>}</div>
+            <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3 print:grid-cols-3">
+              <div class="rounded-lg border border-line bg-sunken/35 p-4">
+                <p class="eyebrow">Estimated value</p>
+                <p class="mt-1.5 text-2xl font-semibold tabular-nums text-ink">{fmtUsd(owner.est_value)}</p>
+                <p class="mt-1"><EstimateBadge /></p>
+              </div>
+              <div class="rounded-lg border border-line bg-sunken/35 p-4">
+                <p class="eyebrow">Estimated equity</p>
+                <p class="mt-1.5 text-2xl font-semibold tabular-nums text-ink">{owner.est_equity != null ? fmtUsd(owner.est_equity) : '—'}</p>
+                <p class="mt-1 text-xs text-ink-muted">{noMortgage ? 'No open mortgage on record' : 'Based on recorded debt'}</p>
+              </div>
+              <div class="rounded-lg border-2 p-4" style="border-color:var(--color-gold);background:var(--color-gold-soft)" data-net-proceeds>
+                <p class="eyebrow !text-gold-strong">Est. seller net proceeds</p>
+                {net
+                  ? <p class="mt-1.5 text-2xl font-semibold tabular-nums text-ink">{fmtUsdCompact(net.low)} – {fmtUsdCompact(net.high)}</p>
+                  : <p class="mt-1.5 text-2xl font-semibold">—</p>}
+                <p class="mt-1 text-2xs font-medium text-gold-strong">After {Math.round(SELLING_COST_RANGE.low * 100)}–{Math.round(SELLING_COST_RANGE.high * 100)}% selling costs</p>
+              </div>
             </div>
-            <p class="mt-3 text-xs text-ink-muted">Net proceeds = estimated equity less selling costs of {Math.round(SELLING_COST_RANGE.low * 100)}% to {Math.round(SELLING_COST_RANGE.high * 100)}% of estimated value (commissions, closing and transfer costs). Estimated value and equity come from {ownerSample ? 'sample owner records (fictional until real owner data is connected)' : 'owner and sales records'}.</p>
+
+            {showBar && (
+              <div class="mt-4 rounded-lg border border-line bg-sunken/20 p-3.5">
+                <div class="mb-2 flex items-center justify-between text-2xs font-medium text-ink-muted">
+                  <span>Estimated Proceeds Allocation (% of Value)</span>
+                  <span class="tabular-nums font-semibold text-ink">{netShare}% Est. Net to Seller</span>
+                </div>
+                <svg viewBox="0 0 600 18" class="h-4 w-full overflow-hidden rounded-full" role="img" aria-label={`Estimated seller net proceeds ${netShare} percent of property value`}>
+                  <rect x="0" y="0" width={netW} height="18" fill="#182230" />
+                  <rect x={netW} y="0" width={costW} height="18" fill="#C69C4A" />
+                  {mortW > 0 && <rect x={netW + costW} y="0" width={mortW} height="18" fill="#CBD5E1" />}
+                </svg>
+                <div class="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1 text-2xs text-ink-muted">
+                  <span class="inline-flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-sm" style="background:#182230"></span>Est. Net Proceeds ({netShare}%)</span>
+                  <span class="inline-flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-sm" style="background:#C69C4A"></span>Selling &amp; Closing Costs (~6%)</span>
+                  {mortW > 0 && <span class="inline-flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-sm" style="background:#CBD5E1"></span>Est. Mortgage Payoff ({mortShare}%)</span>}
+                </div>
+              </div>
+            )}
+
+            <p class="mt-3 text-2xs leading-relaxed text-ink-muted">
+              Net proceeds = estimated equity less estimated selling costs of {Math.round(SELLING_COST_RANGE.low * 100)}% to {Math.round(SELLING_COST_RANGE.high * 100)}% (commissions, title, escrow and transfer fees). Figures derive from {ownerSample ? 'sample owner records' : 'recorded title, assessor and valuation data'}.
+            </p>
           </>
         )
-        : <p class="text-sm text-ink-muted">Estimated value is not on record for this property yet, so no equity or net-proceeds range is shown.</p>}
+        : <p class="mt-2 text-sm text-ink-muted">Estimated valuation is not yet on record for this parcel, so no equity or net-proceeds range is displayed.</p>}
     </section>
 
+    <!-- Neighborhood Momentum with 6-Month SVG Trend Bars -->
     <section aria-labelledby="momentum-h" class="break-inside-avoid" data-momentum>
-      <h2 id="momentum-h" class="t-h2 mb-1">{p.neighborhood} momentum</h2>
-      <p class="mb-3 text-sm text-ink-muted">Last 3 full months against the 3 before, to {asOf}. {trends.is_sample ? 'Includes sample figures.' : ''}</p>
+      <div class="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+        <h2 id="momentum-h" class="t-h2">{p.neighborhood} market momentum</h2>
+        <span class="text-xs text-ink-muted">Last 3 full months vs. prior 3 months · {asOf}</span>
+      </div>
       {tiles.length === 0
-        ? <p class="text-sm text-ink-muted">Not enough history for this neighborhood yet.</p>
-        : <ul class="grid grid-cols-1 gap-3 sm:grid-cols-3 print:grid-cols-3">
+        ? <p class="text-sm text-ink-muted">Not enough neighborhood history on record yet.</p>
+        : <ul class:list={['grid grid-cols-1 gap-3', tiles.length === 1 ? 'sm:grid-cols-1' : tiles.length === 2 ? 'sm:grid-cols-2 print:grid-cols-2' : 'sm:grid-cols-3 print:grid-cols-3']}>
             {tiles.map((t) => (
-              <li class="rounded-lg border border-line p-4" data-momentum-tile={t.key}>
-                <p class="text-sm font-medium">{t.label} {t.sample && <SampleDataBadge />}</p>
-                <p class="mt-1 text-2xl font-semibold tabular-nums">{fmtNum(t.m!.recent)} {t.m!.pct != null && <span class:list={['text-sm font-semibold', t.m!.pct >= 0 ? 'text-good' : 'text-critical']}>{pct(t.m!.pct)}</span>}</p>
-                <p class="text-xs text-ink-muted">{t.unit}; {fmtNum(t.m!.prior)} in the 3 months before</p>
+              <li class="flex items-end justify-between gap-3 rounded-xl border border-line bg-surface p-4" data-momentum-tile={t.key}>
+                <div class="min-w-0">
+                  <p class="text-xs font-semibold text-ink">{t.label} {t.sample && <SampleDataBadge />}</p>
+                  <p class="mt-1.5 text-2xl font-semibold tabular-nums text-ink">
+                    {fmtNum(t.m!.recent)}
+                    {t.m!.pct != null && (
+                      <span class:list={['ml-1.5 text-xs font-semibold', t.m!.pct >= 0 ? 'text-good' : 'text-critical']}>{pct(t.m!.pct)}</span>
+                    )}
+                  </p>
+                  <p class="mt-0.5 text-2xs text-ink-muted">{t.unit}; {fmtNum(t.m!.prior)} prior 3 mo.</p>
+                </div>
+                {t.bars.length > 0 && (
+                  <svg viewBox="0 0 84 32" class="h-8 w-20 shrink-0" aria-hidden="true">
+                    {t.bars.map((b, idx) => (
+                      <rect
+                        x={idx * 14 + 2}
+                        y={30 - b.h}
+                        width="9"
+                        height={b.h}
+                        rx="2"
+                        fill={idx >= 3 ? '#C69C4A' : '#CBD5E1'}
+                      />
+                    ))}
+                  </svg>
+                )}
               </li>
             ))}
           </ul>}
     </section>
 
-    <section aria-labelledby="around-h" class="break-inside-avoid" data-around>
-      <h2 id="around-h" class="t-h2 mb-1">Recent permit and upzoning activity in {p.neighborhood}</h2>
-      <p class="mb-3 text-sm text-ink-muted">Neighborhood totals, not individual neighbors.</p>
+    <!-- Permit Activity Bar Chart & Upzoning Landscape -->
+    <section aria-labelledby="around-h" class="break-inside-avoid rounded-xl border border-line bg-surface p-5" data-around>
+      <div class="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+        <h2 id="around-h" class="t-h2">Neighborhood permit &amp; upzoning activity</h2>
+        <span class="text-xs text-ink-muted">{p.neighborhood} area totals</span>
+      </div>
       <div class="grid gap-6 sm:grid-cols-2 print:grid-cols-2">
         <div>
-          <h3 class="eyebrow mb-2">Permits approved, last 3 full months</h3>
-          {permitMix.length === 0 ? <p class="text-sm text-ink-muted">None that matter for selling.</p>
-            : <ul class="divide-y divide-line text-sm">{permitMix.map((x) => <li class="flex justify-between gap-3 py-1.5"><span>{x.label}</span><span class="font-medium tabular-nums">{fmtNum(x.n)}</span></li>)}</ul>}
+          <h3 class="eyebrow mb-3">Permits approved (last 3 full months)</h3>
+          {permitMix.length === 0
+            ? <p class="text-sm text-ink-muted">No qualifying residential permits recorded.</p>
+            : <ul class="space-y-2.5 text-sm">
+                {permitMix.map((x) => {
+                  const pctBar = Math.max(6, Math.round((x.n / maxPermit) * 100));
+                  return (
+                    <li>
+                      <div class="mb-1 flex items-center justify-between gap-2 text-xs">
+                        <span class="font-medium text-ink">{x.label}</span>
+                        <span class="font-semibold tabular-nums text-ink">{fmtNum(x.n)}</span>
+                      </div>
+                      <div class="h-2 w-full overflow-hidden rounded-full bg-sunken">
+                        <div class="h-full rounded-full" style={`width:${pctBar}%;background:#182230`}></div>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>}
         </div>
-        <div>
-          <h3 class="eyebrow mb-2">Upzoning-eligible parcels <EstimateBadge /></h3>
-          {upzoning.length === 0 ? <p class="text-sm text-ink-muted">No upzoning screens on record.</p>
-            : <ul class="divide-y divide-line text-sm">{upzoning.map((x) => <li class="flex justify-between gap-3 py-1.5"><span>{x.label}</span><span class="font-medium tabular-nums">{fmtNum(x.n)}</span></li>)}</ul>}
-          <p class="mt-2 text-xs text-ink-muted">In-house screen of SB 9 and SB 79 eligibility; official data is pending.</p>
+
+        <div class="flex flex-col justify-between border-t border-line pt-4 sm:border-l sm:border-t-0 sm:pl-6 sm:pt-0 print:border-l print:border-t-0 print:pl-6 print:pt-0">
+          <div>
+            <h3 class="eyebrow mb-3 flex items-center gap-2">Upzoning-eligible parcels <EstimateBadge /></h3>
+            {upzoning.length === 0
+              ? <p class="text-sm text-ink-muted">No upzoning screens on record.</p>
+              : <div class="grid grid-cols-1 gap-2.5">
+                  {upzoning.map((u) => (
+                    <div class="flex items-center justify-between rounded-lg border border-line bg-sunken/35 px-3.5 py-2.5">
+                      <span class="text-xs font-medium text-ink">{u.label}</span>
+                      <span class="text-base font-semibold tabular-nums text-ink">{fmtNum(u.n)}</span>
+                    </div>
+                  ))}
+                </div>}
+          </div>
+          <p class="mt-3 text-2xs leading-relaxed text-ink-muted">
+            Parcel-level screen of California SB 9 lot-split and SB 79 transit-corridor zoning eligibility; subject to City of San Diego verification.
+          </p>
         </div>
       </div>
     </section>
 
-    <section aria-labelledby="records-h" data-records>
-      <h2 id="records-h" class="t-h2 mb-1">This property: public-record highlights</h2>
-      <p class="mb-3 text-sm text-ink-muted">Permits, upzoning screens and rental licensing on record for this parcel.</p>
-      <SignalTimeline signals={publicSignals} />
+    <!-- Public Record Highlights -->
+    <section aria-labelledby="records-h" class="rounded-xl border border-line bg-surface p-5" data-records>
+      <div class="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+        <h2 id="records-h" class="t-h2">Property public-record highlights</h2>
+        <span class="text-xs text-ink-muted">City of San Diego &amp; County records</span>
+      </div>
+      <SignalTimeline signals={publicSignals} clientFacing={true} />
     </section>
   </article>
 </PrintShell>
 <style is:global>
+  /* Presentation dossier: let the satellite photo & parcel boundary breathe without HUD pills */
+  [data-dossier-print] .aerial-frame .aerial-chip,
+  [data-dossier-print] .aerial-frame .maplibregl-control-container {
+    display: none !important;
+  }
+  @page {
+    size: letter;
+    margin: 0;
+  }
   @media print {
+    * {
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+    main#main {
+      padding: 0.45in 0.5in !important;
+      font-size: 10pt;
+    }
     [data-dossier-print] h2, [data-dossier-print] h3 { break-after: avoid; }
     [data-dossier-print] li, [data-dossier-print] section { break-inside: avoid; }
-    main#main { font-size: 11pt; }
     [data-dossier-print] a { color: inherit; text-decoration: none; }
   }
 </style>

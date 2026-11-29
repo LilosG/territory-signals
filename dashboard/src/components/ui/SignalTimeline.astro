@@ -6,7 +6,7 @@ import SampleDataBadge from './SampleDataBadge.astro';
 import SignalChip from './SignalChip.astro';
 import SourceLink from './SourceLink.astro';
 import EmptyState from './EmptyState.astro';
-export interface Props { signals: Signal[]; class?: string }
+export interface Props { signals: Signal[]; class?: string; clientFacing?: boolean }
 // Dated events only: every item has a date. Owner traits (tenure, equity, mortgage, occupancy) live in the owner panel.
 const signals = Astro.props.signals.filter((s) => !!s.signal_date);
 ---
@@ -28,7 +28,9 @@ const signals = Astro.props.signals.filter((s) => !!s.signal_date);
             </div>
             <div class="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1">
               <SourceLink sourceKey={s.source_key} recordId={s.source_record_id} />
-              <ConfidenceIndicator confidence={s.confidence} method={s.match_method} />
+              {Astro.props.clientFacing
+                ? <span class="text-xs text-ink-muted">Verified public record</span>
+                : <ConfidenceIndicator confidence={s.confidence} method={s.match_method} />}
             </div>
           </div>
         </li>

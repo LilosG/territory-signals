@@ -2,24 +2,20 @@
 
     python -m territory.enrich_attom --client kaiser-team --limit 250 --max-calls 450 [--cloud]
 
-Selects the highest-priority residential parcels (non-sample signal points, then builder-bait / STR /
-tax-default candidates), loads their real ATTOM owner, mailing, value, mortgage and recorder history,
-writes real rows with ``provider='attom', is_sample=false`` and emits recorder signals, then refreshes
-the portfolio layer, scores, runs the historical backtest and rebuilds the dashboard aggregates.
-
-In hybrid mode every parcel that is not enriched keeps its labeled ``SampleOwnerProvider`` row. When an
-ATTOM response has no property for a selected parcel, the same command writes that parcel's labeled
-sample fallback (unless an identical row already exists).
-
-No live network call happens unless a real API key is present; tests inject recorded fixtures through
-``fetcher`` and spend $0.00.
+Selects the highest-priority residential parcels (uncached parcels first so multi-day trial runs
+advance cleanly down the ranked list, then builder-bait / STR / tax-default candidates, then non-sample
+signal points), loads their real ATTOM owner, mailing, value, mortgage and recorder history, writes
+real rows with ``provider='attom', is_sample=false`` and emits recorder signals, then refreshes the
+portfolio layer, scores, runs the historical backtest and rebuilds the dashboard aggregates.
 """
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from psycopg.types.json import Jsonb
@@ -38,6 +34,25 @@ from territory.scoring_engine import load_scoring_config, norm_doc_type
 SOURCE_KEY = "attom"
 DEFAULT_LIMIT = 250
 DEFAULT_MAX_CALLS = 450
+
+
+def _load_dotenv() -> None:
+    """Load root or pipelines/territory .env if ATTOM_API_KEY is not already in os.environ."""
+    if os.environ.get("ATTOM_API_KEY"):
+        return
+    root = Path(__file__).resolve().parents[2]
+    for candidate in (root / ".env", root / "pipelines" / "territory" / ".env"):
+        if not candidate.is_file():
+            continue
+        for raw in candidate.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
 
 
 @dataclass
@@ -63,9 +78,6 @@ class EnrichResult:
                 "stopped": self.stopped, **self.extras}
 
 
-# ---------------------------------------------------------------------------------------
-# prioritization
-# ---------------------------------------------------------------------------------------
 def _component_points(components: Any) -> float:
     if not isinstance(components, list):
         return 0.0
@@ -87,29 +99,61 @@ def _candidate(recipe_matches: Any, components: Any) -> bool:
                 any(k in ("tax_default", "notice_of_default") for k in keys))
 
 
-def ranked_apns(conn, cfg: Mapping[str, Any], limit: int) -> list[dict[str, Any]]:
-    """Residential parcels in enrichment priority order (candidates first, then non-sample points)."""
+def _full_situs(situs: Optional[str], neighborhood: Optional[str], zip_code: Optional[str]) -> Optional[str]:
+    street = (situs or "").strip()
+    if not street:
+        return None
+    city = "La Jolla" if (neighborhood or "").strip().lower() == "la jolla" else "San Diego"
+    z = (zip_code or "").strip()[:5]
+    return f"{street}, {city}, CA {z}".strip() if z else f"{street}, {city}, CA"
+
+
+def _freshly_cached_apns(conn, refresh_days: Optional[int]) -> set[str]:
+    sql = "select source_record_id, max(fetched_at) from raw_records where source_key = %s group by source_record_id"
+    cached: set[str] = set()
+    cutoff = datetime.now(timezone.utc) - timedelta(days=refresh_days) if refresh_days is not None else None
+    for sid, fetched_at in conn.execute(sql, (SOURCE_KEY,)):
+        if not isinstance(sid, str) or not sid.startswith("apn:"):
+            continue
+        if cutoff is not None and fetched_at is not None:
+            ts = fetched_at if fetched_at.tzinfo else fetched_at.replace(tzinfo=timezone.utc)
+            if ts <= cutoff:
+                continue
+        parts = sid.split(":")
+        if len(parts) >= 3 and parts[2] == "expandedprofile":
+            cached.add(parts[1])
+    return cached
+
+
+def ranked_apns(conn, cfg: Mapping[str, Any], limit: int,
+                refresh_days: Optional[int] = None) -> list[dict[str, Any]]:
+    """Residential parcels in enrichment priority order (uncached first, then candidates, then signal points)."""
+    cached_apns = _freshly_cached_apns(conn, refresh_days)
     rows = conn.execute(
-        "select s.apn, s.score, s.components, s.recipe_matches, p.situs_address "
+        "select s.apn, s.score, s.components, s.recipe_matches, p.situs_address, p.neighborhood, p.zip "
         "  from latest_scores s join parcels p on p.apn = s.apn "
         " where p.land_use = any(%s)", (cfg["residential_codes"],)).fetchall()
     items = []
-    for apn, score, components, recipes, situs in rows:
+    for apn, score, components, recipes, situs, hood, z in rows:
         points = _component_points(components)
-        items.append({"apn": apn, "situs_address": situs, "score": int(score or 0),
-                      "non_sample_points": points, "candidate": _candidate(recipes, components)})
-    items.sort(key=lambda x: (not x["candidate"], -x["non_sample_points"], -x["score"], x["apn"]))
-    if not items:  # no scores yet: still enrich the top residential parcels deterministically
-        items = [{"apn": r[0], "situs_address": r[1], "score": 0, "non_sample_points": 0.0,
-                  "candidate": False} for r in conn.execute(
-            "select apn, situs_address from parcels where land_use = any(%s) order by apn limit %s",
+        items.append({
+            "apn": apn,
+            "situs_address": _full_situs(situs, hood, z) or situs,
+            "score": int(score or 0),
+            "non_sample_points": points,
+            "candidate": _candidate(recipes, components),
+            "already_cached": apn in cached_apns,
+        })
+    items.sort(key=lambda x: (x["already_cached"], not x["candidate"], -x["non_sample_points"], -x["score"], x["apn"]))
+    if not items:
+        items = [{"apn": r[0], "situs_address": _full_situs(r[1], r[2], r[3]) or r[1],
+                  "score": 0, "non_sample_points": 0.0, "candidate": False,
+                  "already_cached": r[0] in cached_apns} for r in conn.execute(
+            "select apn, situs_address, neighborhood, zip from parcels where land_use = any(%s) order by apn limit %s",
             (cfg["residential_codes"], limit))]
     return items[:max(0, limit)]
 
 
-# ---------------------------------------------------------------------------------------
-# enrichment
-# ---------------------------------------------------------------------------------------
 def _existing(conn, provider: str, as_of: date) -> set[tuple]:
     return {(r[0], r[1], r[2], float(r[3]) if r[3] is not None else None) for r in conn.execute(
         "select apn, owner_name, last_sale_date, last_sale_price from owners where provider=%s and as_of=%s",
@@ -130,10 +174,11 @@ def enrich_owners(conn, client, *, limit: int = DEFAULT_LIMIT, max_calls: int = 
                   refresh_days: Optional[int] = None, as_of: Optional[date] = None,
                   fetcher: Optional[Fetcher] = None, sample_fallback: bool = True) -> EnrichResult:
     """Load ATTOM owners/recorder history for prioritized parcels. Does not score or run the backtest."""
+    _load_dotenv()
     as_of = as_of or date.today()
     cfg = load_scoring_config()
     result = EnrichResult()
-    selected = ranked_apns(conn, cfg, limit)
+    selected = ranked_apns(conn, cfg, limit, refresh_days=refresh_days)
     result.selected = len(selected)
     if client.owner_data_provider == "sample" and fetcher is None:
         raise NotConfiguredError(
@@ -151,8 +196,8 @@ def enrich_owners(conn, client, *, limit: int = DEFAULT_LIMIT, max_calls: int = 
         apn, address = item["apn"], item["situs_address"]
         try:
             owner = provider.get_owner(apn, address)
-            docs = provider.get_recorder_documents(apn, address)
-        except QuotaExceededError as exc:      # type: ignore[name-defined]
+            docs = provider.get_recorder_documents(apn, address) if owner is not None else []
+        except QuotaExceededError as exc:
             result.stopped = str(exc)
             break
         if owner is not None:

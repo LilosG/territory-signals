@@ -9,7 +9,7 @@ def test_kaiser_team_loads():
     cfg = load_client("kaiser-team")
     assert cfg.client_id == "kaiser-team"
     assert cfg.territory.zips == ["92037", "92109"]
-    assert cfg.owner_data_provider == "hybrid"
+    assert cfg.owner_data_provider == "attom"
     assert cfg.outreach.mode == "preview"
     assert cfg.team_members == []                       # empty until Mike supplies agents and DRE numbers
 

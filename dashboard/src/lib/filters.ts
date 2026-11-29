@@ -1,6 +1,7 @@
-import type { LeadFilters, LeadSort, LeadStatus } from './data/types';
+import type { LeadFilters, LeadPersona, LeadSort, LeadStatus } from './data/types';
 
 const SORTS: LeadSort[] = ['score', 'recent', 'lot', 'address'];
+const PERSONAS: LeadPersona[] = ['agent', 'flipper', 'developer', 'investor'];
 const STATUSES: LeadStatus[] = ['new', 'draft_ready', 'awaiting_approval', 'approved', 'sent'];
 
 /** Lead/map filters from a query string: recipe, group, hood, range ("60-79"), q (address or APN). */
@@ -13,6 +14,8 @@ export function filtersFrom(sp: URLSearchParams): LeadFilters {
   if (q) f.search = q.slice(0, 80);
   const sort = sp.get('sort') as LeadSort | null, status = sp.get('status') as LeadStatus | null;
   if (sort && SORTS.includes(sort)) f.sort = sort;
+  const persona = sp.get('persona') as LeadPersona | null;
+  if (persona && PERSONAS.includes(persona)) f.persona = persona;
   if (status && STATUSES.includes(status)) f.status = status;
   if (sp.get('new') === '1') f.isNew = true;
   const min = sp.get('min'), max = sp.get('max');

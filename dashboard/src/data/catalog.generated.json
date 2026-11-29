@@ -1,7 +1,7 @@
 {
   "catalog_version": 1,
   "client_id": "kaiser-team",
-  "model_version": "v0.7-attom",
+  "model_version": "v0.8-lifecycle",
   "signal_types": [
     {
       "key": "code_violation_closed",

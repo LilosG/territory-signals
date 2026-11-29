@@ -25,7 +25,7 @@ from territory.config import load_client
 from territory.db import connect, refresh_dashboard_aggregates
 from territory.reports import REPORT_DIR
 from territory.scoring_engine import (
-    Owner, Sig, norm_doc_type, latest_snapshot_dates, load_scoring_config, percentile, resolve_tenure, score_parcel,
+    Owner, Sig, is_non_sale_document, latest_snapshot_dates, load_non_sale_types, load_scoring_config, norm_doc_type, percentile, resolve_tenure, score_parcel,
 )
 
 BATCH = 2000
@@ -40,6 +40,35 @@ def load_residential(conn, cfg) -> list[tuple[str, str | None, str | None, float
     return [(a, pa, lu, float(lot) if lot is not None else None) for a, pa, lu, lot in conn.execute(
         "select apn, planning_area, land_use, lot_sqft from parcels where land_use = any(%s) order by apn",
         (cfg["residential_codes"],))]
+
+
+def load_assessor_facts(conn, apns: list[str]) -> dict[str, dict[str, Any]]:
+    """Official SanGIS County Assessor structural & value fields per parcel."""
+    has_col = conn.execute(
+        "select count(*) from information_schema.columns where table_schema='public' "
+        "and table_name='parcels' and column_name='asr_total'"
+    ).fetchone()[0]
+    if not has_col:
+        return {}
+    rows = conn.execute(
+        "select apn, asr_land, asr_impr, asr_total, owner_occ, living_sqft, unit_qty, "
+        "year_built, last_recorded_doc_date, par_view from parcels where apn = any(%s)",
+        (apns,),
+    ).fetchall()
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        out[r[0]] = {
+            "asr_land": float(r[1]) if r[1] is not None else None,
+            "asr_impr": float(r[2]) if r[2] is not None else None,
+            "asr_total": float(r[3]) if r[3] is not None else None,
+            "owner_occ": r[4],
+            "living_sqft": float(r[5]) if r[5] is not None else None,
+            "unit_qty": int(r[6]) if r[6] is not None else None,
+            "year_built": int(r[7]) if r[7] is not None else None,
+            "last_recorded_doc_date": r[8],
+            "par_view": r[9],
+        }
+    return out
 
 
 def area_median_lots(parcels) -> dict[str, float]:
@@ -64,12 +93,33 @@ def load_owners(conn, apns: list[str]) -> dict[str, Owner]:
     return out
 
 
-def load_sales(conn, apns: list[str]) -> dict[str, list[tuple[date | None, str | None]]]:
-    """apn -> [(sale_date, doc_type)] from sales_history (input to the ownership rule)."""
+def load_sales(conn, apns: list[str], non_sale_types=None) -> dict[str, list[tuple[date | None, str | None]]]:
+    """apn -> [(sale_date, doc_type)] from sales_history (excluding financing/nominal non-sales)."""
+    non_sales = non_sale_types if non_sale_types is not None else load_non_sale_types()
     out: dict[str, list] = defaultdict(list)
-    for apn, d, t in conn.execute(
-            "select apn, sale_date, doc_type from sales_history where apn = any(%s)", (apns,)):
+    for apn, d, t, price in conn.execute(
+            "select apn, sale_date, doc_type, sale_price from sales_history where apn = any(%s)", (apns,)):
+        if is_non_sale_document(t, float(price) if price is not None else None, non_sales):
+            continue
         out[apn].append((d, t))
+    return out
+
+
+def latest_arm_length_sales(sales: Mapping[str, Sequence[tuple[date | None, str | None]]],
+                            owners: Mapping[str, Owner],
+                            as_of: date,
+                            transfer_types: Mapping[str, Any]) -> dict[str, date]:
+    """Latest arm's-length sale date (<= as_of) per parcel for retiring prior-owner dynamic signals."""
+    transfers = {norm_doc_type(t) for t in transfer_types}
+    out: dict[str, date] = {}
+    for apn, rows in sales.items():
+        dates = [d for d, t in rows if d is not None and d <= as_of and norm_doc_type(t) not in transfers]
+        if dates:
+            out[apn] = max(dates)
+    for apn, o in owners.items():
+        if o is not None and not o.is_sample and o.transfer_date is None and o.last_sale_date is not None and o.last_sale_date <= as_of:
+            if apn not in out or o.last_sale_date > out[apn]:
+                out[apn] = o.last_sale_date
     return out
 
 
@@ -89,21 +139,74 @@ NORM_DOC_TYPE_SQL = "lower(regexp_replace(btrim(coalesce(doc_type, '')), '\\s+',
 
 
 def load_suppressed(conn, apns: list[str], as_of: date, months: int,
-                    transfer_types=()) -> dict[str, str]:
+                    transfer_types=(), non_sale_types=None) -> dict[str, str]:
     """apn -> reason. Recent arm's-length sale (sales_history) or an active suppressions row.
-    Transfers by death, trust or inheritance (config/transfer_types.yaml) are not sales and never suppress."""
+    Transfers by death/trust/inheritance and non-sale financing/nominal deeds never suppress."""
+    non_sales = non_sale_types if non_sale_types is not None else load_non_sale_types()
+    transfers = {norm_doc_type(t) for t in transfer_types}
     cutoff = as_of - relativedelta(months=months)
     out: dict[str, str] = {}
-    for (apn,) in conn.execute(
-            "select distinct apn from sales_history where apn = any(%s) and sale_date >= %s "
-            f"and sale_date <= %s and not ({NORM_DOC_TYPE_SQL} = any(%s))",
-            (apns, cutoff, as_of, [norm_doc_type(t) for t in transfer_types])):
+    for apn, doc_type, price in conn.execute(
+            "select apn, doc_type, sale_price from sales_history where apn = any(%s) and sale_date >= %s "
+            "and sale_date <= %s",
+            (apns, cutoff, as_of)):
+        if norm_doc_type(doc_type) in transfers:
+            continue
+        if is_non_sale_document(doc_type, float(price) if price is not None else None, non_sales):
+            continue
         out[apn] = f"sale within {months} months"
     for apn, reason in conn.execute(
             "select apn, reason from suppressions where apn = any(%s) "
             "and (until_date is null or until_date >= %s)", (apns, as_of)):
         out[apn] = f"suppression: {reason}"
     return out
+
+
+def load_ai_permit_intents(conn) -> dict[str, dict[str, Any]]:
+    """Latest validated non-sample OpenRouter permit_intent extraction per approval_id."""
+    if conn.execute("select to_regclass('public.ai_outputs')").fetchone()[0] is None:
+        return {}
+    rows = conn.execute(
+        "select distinct on (subject_id) subject_id, output "
+        "from ai_outputs "
+        "where task = 'permit_intent' and uses_sample = false and output ->> 'intent' is not null "
+        "order by subject_id, created_at desc"
+    ).fetchall()
+    out: dict[str, dict[str, Any]] = {}
+    for sid, payload in rows:
+        if isinstance(payload, dict) and payload.get("intent"):
+            out[str(sid)] = payload
+    return out
+
+
+def apply_ai_permit_intent(sig: Sig, ai_map: Mapping[str, Mapping[str, Any]]) -> Sig:
+    """Refine a permit_approved signal group using validated OpenRouter AI text extraction."""
+    if sig.type != "permit_approved":
+        return sig
+    aid = str((sig.details or {}).get("approval_id") or sig.source_record_id or "")
+    ai = ai_map.get(aid)
+    if not ai:
+        return sig
+    intent = str(ai.get("intent") or "")
+    try:
+        conf = float(ai.get("confidence") or 0.0)
+    except (TypeError, ValueError):
+        conf = 0.0
+    new_group = sig.group
+    if intent == "prep_to_sell" and conf >= 0.75 and sig.group in ("remodel_addition", "maintenance", "other"):
+        new_group = "pre_sale_prep"
+    elif intent == "investment_or_redevelopment" and conf >= 0.75 and sig.group in ("maintenance", "other"):
+        new_group = "remodel_addition"
+    elif intent == "maintenance" and conf >= 0.85 and sig.group == "pre_sale_prep":
+        new_group = "maintenance"
+    new_details = dict(sig.details or {})
+    new_details["ai_intent"] = intent
+    new_details["ai_confidence"] = round(conf, 3)
+    if ai.get("quote"):
+        new_details["ai_quote"] = str(ai["quote"])
+    if new_group != sig.group:
+        new_details["ai_reclassified_from"] = sig.group
+    return replace(sig, group=new_group, details=new_details)
 
 
 def load_signals(conn, apns: list[str], types: list[str]) -> dict[str, list[Sig]]:
@@ -117,8 +220,12 @@ def load_signals(conn, apns: list[str], types: list[str]) -> dict[str, list[Sig]
     return by_apn
 
 
-def load_snapshot_dates(conn, cfg) -> dict[str, date]:
+def load_snapshot_dates(conn, cfg, as_of: date | None = None) -> dict[str, date]:
     snaps = [t for t, c in cfg["signals"].items() if c.get("snapshot")]
+    if as_of is not None:
+        return {t: d for t, d in conn.execute(
+            "select signal_type, max(signal_date) from signals where superseded_by is null "
+            "and signal_date <= %s and signal_type = any(%s) group by 1", (as_of, snaps)) if d is not None}
     return {t: d for t, d in conn.execute(
         "select signal_type, max(signal_date) from signals where superseded_by is null "
         "and signal_type = any(%s) group by 1", (snaps,)) if d is not None}
@@ -140,21 +247,33 @@ def run_score(conn, cfg: Mapping[str, Any], as_of: date, scored_at: datetime | N
     apns = [p[0] for p in parcels]
     owners = load_owners(conn, apns)
     # Ownership rule: a transfer by death, trust or inheritance restarts the current owner's tenure.
-    sales = load_sales(conn, apns)
+    non_sales = cfg.get("non_sale_types") or load_non_sale_types()
+    sales = load_sales(conn, apns, non_sales)
     owners = {a: resolve_tenure(o, sales.get(a, []), cfg["transfer_types"]) for a, o in owners.items()}
+    arm_sales = latest_arm_length_sales(sales, owners, as_of, cfg["transfer_types"])
     portfolios = load_portfolios(conn, apns)
     owners = {a: (replace(o, portfolio_key=p[0], portfolio_entity_type=p[1],
                           portfolio_parcel_count=p[2], portfolio_is_sample=p[3])
                   if (p := portfolios.get(a)) else o)
               for a, o in owners.items()}
     suppressed = load_suppressed(conn, apns, as_of, cfg["suppression"]["recent_sale_months"],
-                                 cfg["transfer_types"])
+                                 cfg["transfer_types"], non_sales)
+    ai_intents = load_ai_permit_intents(conn)
     sigs = load_signals(conn, apns, list(cfg["signals"]))
-    snap = load_snapshot_dates(conn, cfg)
+    if ai_intents:
+        sigs = {apn: [apply_ai_permit_intent(s, ai_intents) for s in slist] for apn, slist in sigs.items()}
+    snap = load_snapshot_dates(conn, cfg, as_of=as_of)
     data = loaded_data(conn)
     cutoff = percentile([o.est_equity for o in owners.values() if o.est_equity is not None],
                         cfg["owner_modifiers"]["est_equity_top_quartile"]["percentile"])
     medians = area_median_lots(parcels)
+    assessor = load_assessor_facts(conn, apns)
+    asr_by_area: dict[str, list[float]] = defaultdict(list)
+    for _a, area, _lu, _lot in parcels:
+        v = (assessor.get(_a) or {}).get("asr_total")
+        if area is not None and v and v > 0:
+            asr_by_area[area].append(v)
+    area_asr_medians = {a: percentile(vs, 50) for a, vs in asr_by_area.items()}
     rows, area_of = [], {}
     summary: dict[str, Any] = {
         "model_version": cfg["model_version"], "as_of": str(as_of), "residential_parcels": len(parcels),
@@ -166,15 +285,17 @@ def run_score(conn, cfg: Mapping[str, Any], as_of: date, scored_at: datetime | N
             summary["suppressed"][suppressed[apn].split(":")[0]] += 1
             continue
         r = score_parcel(sigs.get(apn, []), owners.get(apn), cfg, as_of, snap, cutoff, data,
-                        {"lot_sqft": lot, "area_median_lot_sqft": medians.get(area)})
+                        {**(assessor.get(apn) or {}), "lot_sqft": lot, "area_median_lot_sqft": medians.get(area), "area_median_asr_total": area_asr_medians.get(area)},
+                        last_arm_length_sale=arm_sales.get(apn))
         area_of[apn] = area
         rows.append((apn, r["score"], Jsonb(r["components"]), r["reason_text"], r["recipe_matches"],
-                     r["model_version"], scored_at, r["uses_sample_data"], r["primary_recipe"]))
+                     r["model_version"], scored_at, r["uses_sample_data"], r["primary_recipe"],
+                     Jsonb(r["persona_scores"])))
     with conn.cursor() as cur:
         for i in range(0, len(rows), BATCH):
             cur.executemany(
                 "insert into scores (apn, score, components, reason_text, recipe_matches, model_version, "
-                "scored_at, uses_sample_data, primary_recipe) values (%s,%s,%s,%s,%s,%s,%s,%s,%s)", rows[i:i + BATCH])
+                "scored_at, uses_sample_data, primary_recipe, persona_scores) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", rows[i:i + BATCH])
     conn.commit()
     summary["scored"] = len(rows)
     summary["scored_at"] = scored_at
