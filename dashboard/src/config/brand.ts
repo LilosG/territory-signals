@@ -58,7 +58,8 @@ export function rebrandText(text: string | null | undefined): string | null {
   if (brand.key === 'kaiser') return text;
   return text
     .replace(/\bThe Kaiser Team\b/gi, brand.name)
-    .replace(/\bKaiser Team\b/gi, brand.shortName);
+    .replace(/\bKaiser Team\b/gi, brand.shortName)
+    .replace(/\bKaiser\b/gi, brand.shortName);
 }
 
 export const brandCssVars = (b: Brand = brand) =>

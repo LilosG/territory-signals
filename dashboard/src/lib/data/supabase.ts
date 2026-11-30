@@ -270,7 +270,11 @@ export function supabaseProvider(db: SupabaseClient, mark: MarkSample, territory
       if (!p || !sc) return null;
       const o = must(owner, 'owner') as Row | null;
       const sl = must(sales, 'sales') as Row[];
-      const out = must(outreach, 'outreach') as Outreach[];
+      const out = (must(outreach, 'outreach') as Outreach[]).map((item) => ({
+        ...item,
+        content: rebrandText(item.content),
+        original_content: rebrandText(item.original_content),
+      }));
       const ctx = must(context, 'signal context') as LeadDetail['signals'];
       const latestOf = (types: readonly string[]) => {
         const seen = new Set<string>(); const keep: LeadDetail['signals'] = [];
