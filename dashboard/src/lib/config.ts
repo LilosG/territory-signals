@@ -1,3 +1,4 @@
+import { brand } from '../config/brand';
 /** Reads the client config (config/clients/<CLIENT_ID>.yaml). Server only. The YAML files are bundled at build time (Workers has no filesystem). */
 import { parse } from 'yaml';
 import { RECIPES } from './data/catalog';
@@ -29,11 +30,11 @@ export function loadClientConfig(): ClientConfig {
   const raw = parse(entry[1]) as RawClient;
   cached = {
     client_id: raw.client_id,
-    display_name: raw.display_name,
+    display_name: brand.key === 'kaiser' ? raw.display_name : brand.name,
     territory: raw.territory,
     owner_data_provider: raw.owner_data_provider,
     outreach: { ...raw.outreach, approval_required_recipes: raw.outreach.approval_required_recipes ?? [] },
-    team_profile: { display_name: raw.team_profile.display_name, brokerage: raw.team_profile.brokerage ?? '', office_address: raw.team_profile.office_address ?? '' },
+    team_profile: { display_name: brand.key === 'kaiser' ? raw.team_profile.display_name : brand.name, brokerage: brand.key === 'kaiser' ? (raw.team_profile.brokerage ?? '') : '', office_address: brand.key === 'kaiser' ? (raw.team_profile.office_address ?? '') : '' },
     // Names come from the catalog; on/off comes from this client's config file.
     recipes: RECIPES.map((r) => ({ key: r.key, name: r.label, description: r.short_description, enabled: raw.recipes[r.key]?.enabled ?? r.enabled, requires_data: r.requires_data })),
     // AI layer: when it is off, every AI row is ignored and nothing AI-related is shown.

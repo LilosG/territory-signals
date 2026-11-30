@@ -14,7 +14,9 @@
     "screenshots": "tsx scripts/screenshots.ts",
     "check:contrast": "tsx scripts/check-contrast.ts",
     "e2e": "playwright test",
-    "test:unit": "tsx --test src/lib/present.test.ts"
+    "test:unit": "tsx --test src/lib/present.test.ts",
+    "deploy:lilos": "BRAND=lilos npm run build:prod && wrangler deploy",
+    "deploy:all": "npm run deploy && npm run deploy:lilos"
   },
   "dependencies": {
     "@astrojs/cloudflare": "14.4.9",

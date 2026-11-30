@@ -1,3 +1,4 @@
+import { rebrandText } from '../../config/brand';
 import { titleAddress } from '../format';
 import { topSignalLine, recipeSignalLine, type Marked } from '../present';
 import type { SupabaseClient } from '@supabase/supabase-js';
@@ -48,7 +49,7 @@ function toLead(r: Row, now: Date): LeadSummary {
 
 function toOutreachItem(r: Row): OutreachItem {
   return {
-    id: r.id, apn: r.apn, channel: r.channel, status: r.status, recipe: r.recipe, content: r.content,
+    id: r.id, apn: r.apn, channel: r.channel, status: r.status, recipe: r.recipe, content: rebrandText(r.content),
     blocked_reason: r.blocked_reason, blocked: String(r.blocked_reason ?? '').split(';').map((x) => x.trim()).filter(Boolean),
     uses_sample_data: !!r.uses_sample_data, situs_address: titleAddress(r.situs_address) || null, neighborhood: r.neighborhood,
     score: r.score ?? null, assigned_name: r.assigned_name ?? null, created_at: r.created_at, due_date: r.due_date ?? null, approved_by: r.approved_by ?? null,
