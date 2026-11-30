@@ -1,22 +1,93 @@
 ---
 import type { WeeklyBriefAi } from '../../lib/data/types';
-import { fmtDate } from '../../lib/format';
+import { fmtDate, fmtNum } from '../../lib/format';
 import AiTag from './AiTag.astro';
 import CopyButton from './CopyButton.astro';
 /**
- * Executive briefing card (left of the Today hero): deep navy, gold eyebrow, the AI intro and a one-click newsletter block.
- * Without a stored AI briefing it shows a plain summary built from this week's counts (no AI tag) and copies that instead.
+ * Executive briefing card (left of the Today hero): deep navy, gold eyebrow, the AI intro,
+ * a live 3-metric highlight strip computed from current territory data, and quick actions.
  */
-export interface Props { brief: WeeklyBriefAi | null; fallback: string; fallbackWeek: string }
-const { brief, fallback, fallbackWeek } = Astro.props;
+export interface HeroHighlights {
+  topLead?: { apn: string; address: string; neighborhood: string | null; score: number } | null;
+  topStrategy?: { key: string; label: string; newThisWeek: number; parcels: number } | null;
+  approvalsTotal: number;
+  newSignalsTotal: number;
+  leadsTotal: number;
+}
+export interface Props {
+  brief: WeeklyBriefAi | null;
+  fallback: string;
+  fallbackWeek: string;
+  highlights?: HeroHighlights;
+}
+const { brief, fallback, fallbackWeek, highlights } = Astro.props;
 const block = brief ? `${brief.title}\n\n${brief.newsletter_paragraph}` : fallback;
+const topLead = highlights?.topLead ?? null;
+const topStrategy = highlights?.topStrategy ?? null;
 ---
 <section aria-labelledby="week-h" data-week-card={brief ? "" : undefined} data-hero-brief class="flex h-full flex-col rounded-xl border border-white/10 bg-hero p-6 text-white shadow-lift sm:p-8">
-  <p class="eyebrow-gold">Weekly territory briefing · Week of {fmtDate(brief?.week_start ?? fallbackWeek)}</p>
-  <div class="mt-2 flex flex-wrap items-center gap-2"><h2 id="week-h" class="text-2xl font-semibold tracking-tight text-white">{brief?.title ?? 'This week'}</h2>{brief && <AiTag class="!border-white/30 !bg-white/10 !text-white" />}</div>
-  <p class="mt-3 max-w-prose text-base leading-7 text-white/90" data-week-intro>{brief?.intro ?? fallback}</p>
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <p class="eyebrow-gold">Weekly territory briefing · Week of {fmtDate(brief?.week_start ?? fallbackWeek)}</p>
+    <span class="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-2.5 py-0.5 text-2xs font-medium text-white/80">
+      <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
+      Live · {fmtDate(fallbackWeek)}
+    </span>
+  </div>
+
+  <div class="mt-2.5 flex flex-wrap items-center gap-2">
+    <h2 id="week-h" class="text-2xl font-semibold tracking-tight text-white">{brief?.title ?? 'This week'}</h2>
+    {brief && <AiTag class="!border-white/30 !bg-white/10 !text-white" />}
+  </div>
+
+  <p class="mt-3 max-w-prose text-sm leading-6 text-white/85 sm:text-base sm:leading-7" data-week-intro>{brief?.intro ?? fallback}</p>
+
+  {highlights && (
+    <div class="mt-5 grid gap-3 sm:grid-cols-3" data-hero-highlights>
+      {topLead ? (
+        <a href={`/leads/${topLead.apn}`} class="group flex flex-col justify-between rounded-lg border border-white/12 bg-white/[0.05] p-3.5 transition hover:border-[#f2d9a6]/40 hover:bg-white/[0.09] focus-visible:outline-white">
+          <span class="flex items-center justify-between gap-2 text-2xs font-medium uppercase tracking-wider text-white/60">
+            <span>Top lead</span>
+            <span class="rounded bg-[#f2d9a6]/15 px-1.5 py-0.5 font-semibold tabular-nums text-[#f2d9a6]">{topLead.score}</span>
+          </span>
+          <span class="mt-1.5 truncate text-sm font-semibold text-white group-hover:text-[#f2d9a6]">{topLead.address}</span>
+          <span class="mt-0.5 truncate text-xs text-white/65">{topLead.neighborhood ?? 'View brief →'}</span>
+        </a>
+      ) : (
+        <div class="flex flex-col justify-between rounded-lg border border-white/10 bg-white/[0.04] p-3.5">
+          <span class="text-2xs font-medium uppercase tracking-wider text-white/60">Scored leads</span>
+          <span class="mt-1.5 text-lg font-semibold tabular-nums text-white">{fmtNum(highlights.leadsTotal)}</span>
+          <span class="mt-0.5 text-xs text-white/65">Active in territory</span>
+        </div>
+      )}
+
+      {topStrategy ? (
+        <a href={`/leads?recipe=${topStrategy.key}`} class="group flex flex-col justify-between rounded-lg border border-white/12 bg-white/[0.05] p-3.5 transition hover:border-[#f2d9a6]/40 hover:bg-white/[0.09] focus-visible:outline-white">
+          <span class="flex items-center justify-between gap-2 text-2xs font-medium uppercase tracking-wider text-white/60">
+            <span>Top mover</span>
+            {topStrategy.newThisWeek > 0 && <span class="rounded bg-emerald-400/15 px-1.5 py-0.5 font-semibold tabular-nums text-emerald-300">+{topStrategy.newThisWeek}</span>}
+          </span>
+          <span class="mt-1.5 truncate text-sm font-semibold text-white group-hover:text-[#f2d9a6]">{topStrategy.label}</span>
+          <span class="mt-0.5 truncate text-xs tabular-nums text-white/65">{fmtNum(topStrategy.parcels)} matching parcels</span>
+        </a>
+      ) : (
+        <div class="flex flex-col justify-between rounded-lg border border-white/10 bg-white/[0.04] p-3.5">
+          <span class="text-2xs font-medium uppercase tracking-wider text-white/60">Weekly signals</span>
+          <span class="mt-1.5 text-lg font-semibold tabular-nums text-white">{fmtNum(highlights.newSignalsTotal)}</span>
+          <span class="mt-0.5 text-xs text-white/65">Detected this week</span>
+        </div>
+      )}
+
+      <a href="/outreach?tab=awaiting_approval" class="group flex flex-col justify-between rounded-lg border border-white/12 bg-white/[0.05] p-3.5 transition hover:border-[#f2d9a6]/40 hover:bg-white/[0.09] focus-visible:outline-white">
+        <span class="text-2xs font-medium uppercase tracking-wider text-white/60">Outreach queue</span>
+        <span class="mt-1.5 text-sm font-semibold tabular-nums text-white group-hover:text-[#f2d9a6]">{fmtNum(highlights.approvalsTotal)} awaiting approval</span>
+        <span class="mt-0.5 text-xs tabular-nums text-white/65">{fmtNum(highlights.newSignalsTotal)} new signals · {fmtNum(highlights.leadsTotal)} leads</span>
+      </a>
+    </div>
+  )}
+
   <div class="mt-auto flex flex-wrap items-center gap-x-5 gap-y-3 pt-6">
     <CopyButton tone="hero" label="Copy newsletter block" text={block} id="copy-newsletter" />
     {brief && <a href={`/reports/briefings/${brief.week_start}`} class="text-sm font-medium text-[#f2d9a6] underline-offset-4 hover:underline focus-visible:outline-white" data-week-link>Read the full briefing →</a>}
+    {topLead && <a href={`/leads/${topLead.apn}/presentation`} class="text-sm font-medium text-white/80 underline-offset-4 hover:text-white hover:underline focus-visible:outline-white">Open top dossier →</a>}
   </div>
 </section>

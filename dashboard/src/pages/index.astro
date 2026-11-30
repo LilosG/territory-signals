@@ -34,6 +34,15 @@ const activeRecipes = withHigh.filter((r) => r.new_this_week > 0 || r.high > 0).
 const quietRecipes = feed.recipe_strip.filter((r) => !activeRecipes.some((a) => a.key === r.key));
 const summary = `${fmtNum(feed.new_signals_total)} new signals this week across ${where}, ${fmtNum(feed.leads_total)} scored leads, ${fmtNum(feed.approvals_total)} drafts awaiting approval.`;
 const anyAiHeadline = feed.top_leads.some((l) => l.ai_headline);
+const lead0 = feed.top_leads[0];
+const strat0 = activeRecipes[0];
+const heroHighlights = {
+  topLead: lead0 ? { apn: lead0.parcel.apn, address: lead0.parcel.situs_address ?? `APN ${lead0.parcel.apn}`, neighborhood: lead0.parcel.neighborhood, score: lead0.score.score } : null,
+  topStrategy: strat0 ? { key: strat0.key, label: strat0.label, newThisWeek: strat0.new_this_week, parcels: strat0.parcels } : null,
+  approvalsTotal: feed.approvals_total,
+  newSignalsTotal: feed.new_signals_total,
+  leadsTotal: feed.leads_total,
+};
 ---
 <AppShell title="Today" active="today">
   <PageHeader eyebrow={fmtDate(feed.as_of.slice(0, 10))} title={`${greeting} · ${where}`} description="Your best leads and what changed this week.">
@@ -43,7 +52,7 @@ const anyAiHeadline = feed.top_leads.some((l) => l.ai_headline);
 
   <Stack gap={8}>
     <div class="grid gap-6 lg:grid-cols-[65fr_35fr]" data-hero-split>
-      <WeekCard brief={feed.weekly} fallback={summary} fallbackWeek={today} />
+      <WeekCard brief={feed.weekly} fallback={summary} fallbackWeek={today} highlights={heroHighlights} />
       <StrategyPanel active={activeRecipes} quiet={quietRecipes} />
     </div>
     <Grid cols={4} gap={4} class="[&>*]:min-w-0">
